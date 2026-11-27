@@ -1,0 +1,243 @@
+'use strict';
+/**
+ * Surround Studio — moteur audio.
+ * Fonctions pures : profils de sortie, graphe de filtres FFmpeg, estimation de poids, commandes.
+ * Ordre des canaux : standard FFmpeg / SMPTE (FL FR FC LFE ... ) — identique AC-3 / DTS / TrueHD.
+ */
+
+const LAYOUTS = {
+  '5.1': { ff: '5.1(side)', channels: ['FL', 'FR', 'FC', 'LFE', 'SL', 'SR'] },
+  '7.1': { ff: '7.1', channels: ['FL', 'FR', 'FC', 'LFE', 'BL', 'BR', 'SL', 'SR'] },
+};
+
+// Métadonnées d'affichage des canaux (nom de piste, rôle)
+const CHANNEL_INFO = {
+  FL: { name: 'L', long: 'Avant gauche', role: 'Musique, effets larges' },
+  FR: { name: 'R', long: 'Avant droite', role: 'Musique, effets larges' },
+  FC: { name: 'C', long: 'Centre', role: 'Dialogues' },
+  LFE: { name: 'LFE', long: 'Basses fréquences', role: 'Caisson 20–120 Hz' },
+  SL: { name: 'Ls', long: 'Surround gauche', role: 'Ambiance latérale' },
+  SR: { name: 'Rs', long: 'Surround droit', role: 'Ambiance latérale' },
+  BL: { name: 'Lrs', long: 'Surround arrière gauche', role: 'Précision arrière' },
+  BR: { name: 'Rrs', long: 'Surround arrière droit', role: 'Précision arrière' },
+};
+
+/**
+ * Profils de sortie. `bitrateKbps` = débit constant ; `lossless` = estimation empirique.
+ */
+const FORMATS = {
+  ac3: {
+    id: 'ac3', label: 'Dolby Digital (AC-3)', short: 'AC-3', layouts: ['5.1'],
+    detail: '5.1 · 640 kbps', bitrateKbps: 640, lossless: false, limit: 0.84, sampleFmt: 'fltp',
+    codecArgs: ['-c:a', 'ac3', '-b:a', '640k', '-ar', '48000', '-dialnorm', '-31',
+      '-center_mixlev', '0.707', '-surround_mixlev', '0.5'],
+    trackTitle: (l) => `Dolby Digital ${l} · 640 kbps`,
+  },
+  dts: {
+    id: 'dts', label: 'DTS (Digital Theater Systems)', short: 'DTS', layouts: ['5.1'],
+    detail: '5.1 · 1509 kbps', bitrateKbps: 1509.75, lossless: false, limit: 0.84, sampleFmt: 's32',
+    codecArgs: ['-c:a', 'dca', '-strict', '-2', '-b:a', '1509750', '-ar', '48000'],
+    trackTitle: (l) => `DTS ${l} · 1509 kbps`,
+  },
+  truehd: {
+    id: 'truehd', label: 'Dolby TrueHD', short: 'TrueHD', layouts: ['5.1'], 
+    detail: '5.1 · sans perte', lossless: true, ratio: 0.55, limit: 0.89, sampleFmt: 's32p',
+    codecArgs: ['-c:a', 'truehd', '-strict', '-2', '-ar', '48000'],
+    trackTitle: (l) => `Dolby TrueHD ${l} · sans perte`,
+  },
+};
+
+const LOUDNESS_TARGETS = {
+  off: { label: 'Aucune normalisation', I: null },
+  atsc: { label: 'ATSC A/85 · −24 LKFS', I: -24, TP: -2, LRA: 15 },
+  ebu: { label: 'EBU R128 · −23 LUFS', I: -23, TP: -2, LRA: 15 },
+  cine: { label: 'Cinéma · −27 LKFS', I: -27, TP: -2, LRA: 18 },
+};
+
+const r = (n) => Math.round(n * 10000) / 10000;
+const dbToLin = (db) => Math.pow(10, db / 20);
+
+/** Gains par défaut (dB) selon le type de source et la disposition. */
+function defaultGains(sourceChannels, layoutId) {
+  const mono = sourceChannels === 1;
+  const g = mono
+    ? { FL: -6, FR: -6, FC: 0, LFE: -3, SL: -12, SR: -12, BL: -15, BR: -15 }
+    : { FL: 0, FR: 0, FC: 0, LFE: 0, SL: -2, SR: -2, BL: -5, BR: -5 };
+  const out = {};
+  LAYOUTS[layoutId].channels.forEach((c) => { out[c] = g[c]; });
+  return out;
+}
+
+const DEFAULT_OPTIONS = { dialogueBoostDb: 4, dialogueAutoLevel: true, loudness: 'atsc' };
+
+/** Description lisible du traitement appliqué à chaque canal (affichée dans l'UI). */
+function describeChain(channel, sourceChannels, opts) {
+  const mono = sourceChannels === 1;
+  const o = Object.assign({}, DEFAULT_OPTIONS, opts);
+  switch (channel) {
+    case 'FC': return `Passe-haut 80 Hz · anti-boue 250 Hz −1,5 dB · présence 3 kHz +3 dB · compresseur 3:1${o.dialogueAutoLevel ? ' · nivellement voix' : ''} · +${o.dialogueBoostDb} dB · limiteur −1 dBFS`;
+    case 'FL': case 'FR': return mono ? 'Pseudo-stéréo décorrélée (Haas 11/17 ms) · passe-haut 150 Hz' : 'Extraction centre −25 % · creux 2,5 kHz −1,5 dB (laisse la voix au centre)';
+    case 'LFE': return 'Somme mono · passe-bas 120 Hz (2×) · passe-haut 20 Hz';
+    case 'SL': case 'SR': return mono ? 'Ambiance par écho (40/70 ms) · passe-haut 100 Hz · passe-bas 9 kHz' : 'Différence L−R (phase opposée) · passe-haut 100 Hz · retard 12 ms';
+    case 'BL': case 'BR': return mono ? 'Ambiance diffuse (écho 60/90 ms) · passe-haut 120 Hz · passe-bas 8 kHz' : 'Différence L−R · passe-haut 120 Hz · retard 25 ms';
+    default: return '';
+  }
+}
+
+/**
+ * Construit le graphe filter_complex.
+ * @returns {string} graphe se terminant par l'étiquette [out]
+ */
+function buildFilterGraph({ audioIndex = 0, sourceChannels = 2, layout = '5.1', gains, options = {}, formatId = 'ac3',
+  finalLoudnorm = null, analysis = false }) {
+  const L = LAYOUTS[layout];
+  const F = FORMATS[formatId];
+  const o = Object.assign({}, DEFAULT_OPTIONS, options);
+  const mono = sourceChannels === 1;
+  const gn = Object.assign(defaultGains(sourceChannels, layout), gains || {});
+  const is71 = layout === '7.1';
+  const parts = [];
+
+  // 1) Entrée normalisée : 48 kHz, flottant planaire, mono ou stéréo (downmix standard si > 2 canaux)
+  const pre = sourceChannels > 2
+    ? `aresample=osr=48000:ocl=stereo,aformat=sample_fmts=fltp:channel_layouts=stereo`
+    : `aresample=osr=48000,aformat=sample_fmts=fltp:channel_layouts=${mono ? 'mono' : 'stereo'}`;
+
+  // 2) Matrice de routage (pan) : une sortie par canal de la disposition
+  let m;
+  if (mono) {
+    m = { FL: 'c0', FR: 'c0', FC: 'c0', LFE: 'c0', SL: 'c0', SR: 'c0', BL: 'c0', BR: 'c0' };
+  } else {
+    // Centre dérivé de la somme M/2 ; avant = source − 25 % du centre ; surround = différence (S/2).
+    m = {
+      FL: '0.75*c0-0.25*c1', FR: '0.75*c1-0.25*c0', FC: '0.5*c0+0.5*c1', LFE: '0.5*c0+0.5*c1',
+      SL: is71 ? '0.5*c0-0.5*c1' : '0.5*c0-0.5*c1', SR: is71 ? '0.5*c1-0.5*c0' : '0.5*c1-0.5*c0',
+      BL: '0.5*c0-0.5*c1', BR: '0.5*c1-0.5*c0',
+    };
+  }
+  const panSpec = L.channels.map((c) => `${c}=${m[c]}`).join('|');
+  parts.push(`[0:a:${audioIndex}]${pre},pan=${L.ff}|${panSpec},channelsplit=channel_layout=${L.ff}${L.channels.map((c) => `[s_${c}]`).join('')}`);
+
+  // 3) Traitement par canal
+  const g = (c) => `volume=${r(gn[c])}dB`;
+  const boost = o.dialogueBoostDb;
+  const chains = {
+    FC: [
+      'highpass=f=80:poles=2',
+      'equalizer=f=250:t=q:w=1.0:g=-1.5',
+      'equalizer=f=3000:t=q:w=0.8:g=3',
+      'acompressor=threshold=0.08:ratio=3:attack=8:release=120:makeup=1.5:knee=3',
+      o.dialogueAutoLevel ? 'speechnorm=p=0.85:e=3:c=3:r=0.0002:l=1' : null,
+      `volume=${r(boost + gn.FC)}dB`,
+      'alimiter=limit=0.89:attack=3:release=60:level=0',
+    ],
+    FL: mono ? ['highpass=f=150', 'adelay=delays=11:all=1', g('FL')] : ['equalizer=f=2500:t=q:w=0.9:g=-1.5', g('FL')],
+    FR: mono ? ['highpass=f=150', 'adelay=delays=17:all=1', g('FR')] : ['equalizer=f=2500:t=q:w=0.9:g=-1.5', g('FR')],
+    LFE: ['lowpass=f=120:poles=2', 'lowpass=f=120:poles=2', 'highpass=f=20', g('LFE')],
+    SL: mono ? ['highpass=f=100', 'lowpass=f=9000', 'aecho=0.8:0.7:40|70:0.35|0.2', g('SL')]
+      : ['highpass=f=100', 'adelay=delays=12:all=1', g('SL')],
+    SR: mono ? ['highpass=f=100', 'lowpass=f=9000', 'aecho=0.8:0.7:47|83:0.35|0.2', g('SR')]
+      : ['highpass=f=100', 'adelay=delays=12:all=1', g('SR')],
+    BL: mono ? ['highpass=f=120', 'lowpass=f=8000', 'aecho=0.8:0.7:60|90:0.3|0.2', g('BL')]
+      : ['highpass=f=120', 'adelay=delays=25:all=1', g('BL')],
+    BR: mono ? ['highpass=f=120', 'lowpass=f=8000', 'aecho=0.8:0.7:67|97:0.3|0.2', g('BR')]
+      : ['highpass=f=120', 'adelay=delays=25:all=1', g('BR')],
+  };
+  L.channels.forEach((c) => {
+    parts.push(`[s_${c}]${chains[c].filter(Boolean).join(',')}[p_${c}]`);
+  });
+
+  // 4) Réassemblage + limiteur final (marge de true-peak) + normalisation éventuelle
+  let tail = `join=inputs=${L.channels.length}:channel_layout=${L.ff}`;
+  const post = [];
+  if (finalLoudnorm) {
+    post.push(finalLoudnorm);
+    post.push('aresample=osr=48000'); // loudnorm travaille en 192 kHz
+  }
+  post.push(`alimiter=limit=${F.limit}:attack=2:release=50:level=0`);
+  post.push(`aformat=sample_fmts=${F.sampleFmt}:channel_layouts=${L.ff}`);
+  parts.push(`${L.channels.map((c) => `[p_${c}]`).join('')}${tail},${post.join(',')}[out]`);
+  return parts.join(';');
+}
+
+function loudnormFilter(target, measured) {
+  const t = LOUDNESS_TARGETS[target];
+  if (!t || t.I === null) return null;
+  let f = `loudnorm=I=${t.I}:TP=${t.TP}:LRA=${t.LRA}`;
+  if (measured) {
+    f += `:measured_I=${measured.input_i}:measured_TP=${measured.input_tp}:measured_LRA=${measured.input_lra}` +
+      `:measured_thresh=${measured.input_thresh}:offset=${measured.target_offset}:linear=true`;
+  }
+  return f + ':print_format=json';
+}
+
+/** Estimation de poids (octets). */
+function estimateSize({ formatId, layout, durationSec, sourceSize, originalAudioBytes = 0, keepOriginal = true, losslessKbps = null }) {
+  const F = FORMATS[formatId];
+  let kbps;
+  if (F.pcm) kbps = F.bitrateKbps;
+  else if (F.lossless) {
+    const ch = LAYOUTS[layout].channels.length;
+    kbps = losslessKbps || (ch * 24 * 48 * (F.ratio || 0.55));
+  } else kbps = F.bitrateKbps;
+  const newTrack = (kbps * 1000 / 8) * durationSec;
+  const base = sourceSize - (keepOriginal ? 0 : originalAudioBytes);
+  const overhead = 0.002 * (base + newTrack); // Cluster/SimpleBlock Matroska
+  return { newTrack, base, total: base + newTrack + overhead, kbps };
+}
+
+/**
+ * Commande de mux/encodage complète.
+ * @param {object} p {input, output, probe, audioIndex, formatId, layout, gains, options, keepOriginal, measured}
+ */
+function buildEncodeArgs(p) {
+  const F = FORMATS[p.formatId];
+  const probe = p.probe;
+  const src = probe.audio[p.audioIndex];
+  const target = (p.options && p.options.loudness) || DEFAULT_OPTIONS.loudness;
+  const graph = buildFilterGraph({
+    audioIndex: p.audioIndex, sourceChannels: Math.min(src.channels, 3), layout: p.layout, gains: p.gains,
+    options: p.options, formatId: p.formatId, finalLoudnorm: loudnormFilter(target, p.measured),
+  });
+  const args = ['-hide_banner', '-y', '-nostdin', '-i', p.input, '-filter_complex', graph];
+  args.push('-map', '0:v?', '-map', '[out]');
+  if (p.keepOriginal) args.push('-map', '0:a?');
+  args.push('-map', '0:s?', '-map', '0:t?', '-map_chapters', '0');
+  args.push('-c', 'copy');
+  if (probe.subs.some((s) => s.codec === 'mov_text')) args.push('-c:s', 'srt');
+  // La nouvelle piste est le 1er flux audio de sortie
+  args.push(...F.codecArgs.map((a) => a).reduce((acc, a, i, arr) => {
+    // -c:a → -c:a:0 ; autres options audio ciblées sur a:0 également
+    if (a === '-c:a') acc.push('-c:a:0'); else if (a === '-b:a') acc.push('-b:a:0'); else if (a === '-ar') acc.push('-ar:a:0');
+    else if (a === '-strict') acc.push('-strict:a:0'); else acc.push(a);
+    return acc;
+  }, []));
+  const lang = src.lang || 'und';
+  args.push('-metadata:s:a:0', `title=${F.trackTitle(p.layout)}`, '-metadata:s:a:0', `language=${lang}`);
+  args.push('-disposition:a:0', 'default');
+  if (p.keepOriginal) probe.audio.forEach((_, i) => args.push(`-disposition:a:${i + 1}`, '0'));
+  args.push('-progress', 'pipe:1', '-stats_period', '0.5', p.output);
+  return args;
+}
+
+/** Passe 1 : mesure loudnorm (aucun fichier écrit). */
+function buildAnalysisArgs(p) {
+  const src = p.probe.audio[p.audioIndex];
+  const target = (p.options && p.options.loudness) || DEFAULT_OPTIONS.loudness;
+  const graph = buildFilterGraph({
+    audioIndex: p.audioIndex, sourceChannels: Math.min(src.channels, 3), layout: p.layout, gains: p.gains,
+    options: p.options, formatId: p.formatId, finalLoudnorm: loudnormFilter(target, null),
+  });
+  return ['-hide_banner', '-nostdin', '-i', p.input, '-filter_complex', graph, '-map', '[out]', '-f', 'null',
+    '-progress', 'pipe:1', '-stats_period', '0.5', '-'];
+}
+
+function parseLoudnormJson(stderr) {
+  const i = stderr.lastIndexOf('{');
+  const j = stderr.lastIndexOf('}');
+  if (i < 0 || j < i) return null;
+  try { return JSON.parse(stderr.slice(i, j + 1)); } catch (e) { return null; }
+}
+
+module.exports = { LAYOUTS, CHANNEL_INFO, FORMATS, LOUDNESS_TARGETS, DEFAULT_OPTIONS, defaultGains, describeChain,
+  buildFilterGraph, buildEncodeArgs, buildAnalysisArgs, loudnormFilter, parseLoudnormJson, estimateSize, dbToLin };

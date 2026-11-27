@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; media-src 'self' file: blob:; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+<title>Surround Studio</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header id="titlebar">
+  <div class="brand">
+    <svg viewBox="0 0 32 32" width="22" height="22" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8b7bff"/><stop offset="1" stop-color="#35e0c8"/></linearGradient></defs><rect width="32" height="32" rx="9" fill="url(#lg)"/><path d="M6 17h3l2-7 4 13 3-9 2 3h6" fill="none" stroke="#0b0d12" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span>Surround <b>Studio</b></span>
+  </div>
+  <button id="btnOpen" class="btn ghost nodrag"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Ouvrir une vidéo</button>
+  <div id="fileChip" class="chip hidden nodrag"></div>
+  <div class="spacer"></div>
+  <div id="engineState" class="pill nodrag">FFmpeg…</div>
+</header>
+
+<main id="app">
+  <section class="panel stage" id="stagePanel">
+    <div class="video-wrap" id="videoWrap">
+      <video id="video" muted playsinline preload="auto"></video>
+      <div id="dropHint" class="drop">
+        <svg viewBox="0 0 24 24"><path d="M12 16V4m0 0L7 9m5-5 5 5M5 20h14"/></svg>
+        <h2>Déposez une vidéo ici</h2>
+        <p>Pistes audio mono ou stéréo · MKV, MP4, AVI, MOV, TS…</p>
+      </div>
+      <div id="loading" class="loading hidden"><div class="spin"></div><span id="loadingText">Chargement…</span></div>
+      <div class="tc-overlay"><span id="tcBig">00:00:00:00</span></div>
+    </div>
+    <div class="transport" id="transport">
+      <div class="tgroup">
+        <button class="tbtn" data-act="start" title="Début (Début)"><svg viewBox="0 0 24 24"><path d="M6 5v14M19 5l-9 7 9 7z"/></svg></button>
+        <button class="tbtn" data-act="back5" title="Reculer 5 s (J)"><svg viewBox="0 0 24 24"><path d="M12 6 3 12l9 6zM21 6l-9 6 9 6z"/></svg></button>
+        <button class="tbtn" data-act="frameBack" title="Image précédente (←)"><svg viewBox="0 0 24 24"><path d="M16 5v14M6 12l8-7v14z"/></svg></button>
+        <button class="tbtn play" id="btnPlay" data-act="play" title="Lecture / Pause (Espace)"><svg id="icoPlay" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></button>
+        <button class="tbtn" data-act="stop" title="Stop (K)"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg></button>
+        <button class="tbtn" data-act="frameFwd" title="Image suivante (→)"><svg viewBox="0 0 24 24"><path d="M8 5v14M18 12l-8 7V5z"/></svg></button>
+        <button class="tbtn" data-act="fwd5" title="Avancer 5 s (L)"><svg viewBox="0 0 24 24"><path d="M12 6l9 6-9 6zM3 6l9 6-9 6z"/></svg></button>
+        <button class="tbtn" data-act="end" title="Fin (Fin)"><svg viewBox="0 0 24 24"><path d="M18 5v14M5 5l9 7-9 7z"/></svg></button>
+      </div>
+      <div class="tc" id="tcMain">00:00:00:00</div>
+      <div class="tc dim">/ <span id="tcTotal">00:00:00:00</span></div>
+      <div class="spacer"></div>
+      <button class="tbtn toggle" id="btnLoop" title="Boucle"><svg viewBox="0 0 24 24"><path d="M17 2l4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4m14-1v2a3 3 0 0 1-3 3H3"/></svg></button>
+      <label class="select-mini">Vitesse
+        <select id="speed"><option value="0.25">0,25×</option><option value="0.5">0,5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
+      </label>
+    </div>
+  </section>
+
+  <aside class="panel export" id="exportPanel">
+    <h3>Format de sortie</h3>
+    <div class="formats" id="formats" role="radiogroup"></div>
+    <div id="layoutRow" class="layout-row"></div>
+
+    <div class="opts">
+      <label class="switch"><input type="checkbox" id="optKeep" checked><span class="knob"></span><span>Conserver les pistes d’origine</span></label>
+      <label class="switch"><input type="checkbox" id="optAuto" checked><span class="knob"></span><span>Nivellement automatique des voix</span></label>
+      <div class="row">
+        <label for="optBoost">Boost dialogues</label>
+        <input type="range" id="optBoost" min="0" max="10" step="0.5" value="4"><output id="outBoost">+4 dB</output>
+      </div>
+      <div class="row">
+        <label for="optLoud">Loudness</label>
+        <select id="optLoud"></select>
+      </div>
+    </div>
+
+    <div class="estimate">
+      <div class="est-head"><span>Poids estimé du MKV final</span><span id="estTag" class="tag"></span></div>
+      <div class="est-big"><span id="estTotal">—</span></div>
+      <div class="bar"><i id="barBase"></i><i id="barNew"></i></div>
+      <div class="legend"><span><i class="dot a"></i>Vidéo + pistes existantes <b id="estBase">—</b></span><span><i class="dot b"></i>Nouvelle piste <b id="estNew">—</b></span></div>
+    </div>
+
+    <div class="out-row">
+      <input id="outPath" type="text" readonly placeholder="Fichier MKV final…">
+      <button id="btnBrowse" class="btn ghost">Parcourir</button>
+    </div>
+    <button id="btnConvert" class="btn primary big" disabled>Convertir et remuxer</button>
+    <div id="jobBox" class="job hidden">
+      <div class="job-top"><span id="jobPhase">…</span><span id="jobPct">0 %</span></div>
+      <div class="progress"><i id="jobBar"></i></div>
+      <button id="btnCancel" class="btn danger small">Annuler</button>
+    </div>
+    <div id="result" class="result hidden"></div>
+  </aside>
+
+  <section class="panel timeline" id="timelinePanel">
+    <div class="tl-head">
+      <h3>Piste audio source</h3>
+      <div id="srcInfo" class="src-info"></div>
+      <div class="spacer"></div>
+      <label class="select-mini hidden" id="trackSelWrap">Piste <select id="trackSel"></select></label>
+      <div class="zoom"><button class="tbtn sm" id="zOut" title="Zoom −">−</button><span id="zLabel">1×</span><button class="tbtn sm" id="zIn" title="Zoom +">+</button><button class="tbtn sm" id="zFit" title="Ajuster">⤢</button></div>
+    </div>
+    <div class="tl-body">
+      <div class="lanes-label" id="lanesLabel"></div>
+      <div class="tl-scroll" id="tlScroll">
+        <div class="tl-inner" id="tlInner">
+          <canvas id="tlCanvas"></canvas>
+          <div class="playhead" id="playhead"><i></i></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel tracks" id="tracksPanel">
+    <div class="tr-head"><h3>Pistes de sortie</h3><span id="trackTitle" class="muted"></span><div class="spacer"></div><button class="btn ghost small" id="btnResetGains">Réinitialiser les gains</button></div>
+    <div class="strips" id="strips"><div class="empty">Ouvrez une vidéo puis choisissez un format pour afficher les canaux et leurs réglages.</div></div>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

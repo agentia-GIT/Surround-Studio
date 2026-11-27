@@ -1,0 +1,40 @@
+{
+  "name": "surround-studio",
+  "productName": "Surround Studio",
+  "version": "1.0.0",
+  "description": "Conversion de pistes audio mono/stéréo en surround (AC-3, DTS, LPCM, TrueHD) avec remux MKV synchronisé",
+  "main": "main.js",
+  "author": "freesoul",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "test:engine": "node tests/run-engine.js",
+    "dist": "electron-builder --win dir --x64"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "local.freesoul.surroundstudio",
+    "productName": "Surround Studio",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "engine.js",
+      "probe.js",
+      "renderer/**/*",
+      "build/icon.png",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        "dir"
+      ]
+    }
+  }
+}

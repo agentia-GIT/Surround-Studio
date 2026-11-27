@@ -1,0 +1,56 @@
+name: Build Windows (Surround Studio)
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Dépendances
+        run: npm ci
+
+      - name: Build Electron (dossier win-unpacked avec SurroundStudio.exe)
+        run: npx electron-builder --win dir --x64
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: FFmpeg (BtbN, GPL) dans le dossier codec
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip'
+          Invoke-WebRequest $url -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg_tmp
+          $bin = Get-ChildItem ffmpeg_tmp -Recurse -Directory -Filter bin | Select-Object -First 1
+          New-Item -ItemType Directory -Force dist/win-unpacked/codec | Out-Null
+          Copy-Item "$($bin.FullName)/ffmpeg.exe","$($bin.FullName)/ffprobe.exe" dist/win-unpacked/codec/
+          # Contrôle : les encodeurs indispensables sont présents
+          $enc = & dist/win-unpacked/codec/ffmpeg.exe -hide_banner -encoders
+          foreach ($e in 'ac3','dca','truehd','pcm_s24le') { if (-not ($enc -match "\b$e\b")) { throw "Encodeur manquant : $e" } }
+
+      - name: Archive
+        shell: pwsh
+        run: |
+          Rename-Item dist/win-unpacked SurroundStudio
+          Compress-Archive -Path dist/SurroundStudio -DestinationPath SurroundStudio-win64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SurroundStudio-win64
+          path: SurroundStudio-win64.zip
+
+      - name: Publier la release (tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: SurroundStudio-win64.zip
