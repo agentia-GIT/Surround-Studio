@@ -6,6 +6,9 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -49,8 +52,10 @@ jobs:
           name: SurroundStudio-win64
           path: SurroundStudio-win64.zip
 
-      - name: Publier la release (tag v*)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publier la release (téléchargement du .exe)
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('build-{0}', github.run_number) }}
+          name: Surround Studio ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('build {0}', github.run_number) }}
+          body: "Dézipper puis lancer SurroundStudio/SurroundStudio.exe (FFmpeg est dans le dossier codec)."
           files: SurroundStudio-win64.zip
