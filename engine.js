@@ -89,7 +89,7 @@ function describeChain(channel, sourceChannels, opts) {
  * @returns {string} graphe se terminant par l'étiquette [out]
  */
 function buildFilterGraph({ audioIndex = 0, sourceChannels = 2, layout = '5.1', gains, options = {}, formatId = 'ac3',
-  finalLoudnorm = null, analysis = false }) {
+  finalLoudnorm = null, waveform = false, previewDownmix = false }) {
   const L = LAYOUTS[layout];
   const F = FORMATS[formatId];
   const o = Object.assign({}, DEFAULT_OPTIONS, options);
@@ -148,7 +148,13 @@ function buildFilterGraph({ audioIndex = 0, sourceChannels = 2, layout = '5.1', 
   });
 
   // 4) Réassemblage + limiteur final (marge de true-peak) + normalisation éventuelle
-  let tail = `join=inputs=${L.channels.length}:channel_layout=${L.ff}`;
+  const tail = `join=inputs=${L.channels.length}:channel_layout=${L.ff}`;
+  const joined = L.channels.map((c) => `[p_${c}]`).join('');
+  if (waveform) {
+    // Forme d'onde de sortie : gains neutres, rééchantillonnage 4 kHz, entiers 16 bits
+    parts.push(`${joined}${tail},aresample=osr=4000,aformat=sample_fmts=s16:channel_layouts=${L.ff}[out]`);
+    return parts.join(';');
+  }
   const post = [];
   if (finalLoudnorm) {
     post.push(finalLoudnorm);
@@ -156,7 +162,13 @@ function buildFilterGraph({ audioIndex = 0, sourceChannels = 2, layout = '5.1', 
   }
   post.push(`alimiter=limit=${F.limit}:attack=2:release=50:level=0`);
   post.push(`aformat=sample_fmts=${F.sampleFmt}:channel_layouts=${L.ff}`);
-  parts.push(`${L.channels.map((c) => `[p_${c}]`).join('')}${tail},${post.join(',')}[out]`);
+  if (previewDownmix) {
+    // Second flux : downmix stéréo (Lo/Ro) pour l'écoute de l'échantillon dans l'application
+    parts.push(`${joined}${tail},${post.join(',')},asplit=2[out][o2]`);
+    parts.push('[o2]pan=stereo|FL=0.8*FL+0.6*FC+0.45*SL|FR=0.8*FR+0.6*FC+0.45*SR,alimiter=limit=0.9:level=0[prev]');
+  } else {
+    parts.push(`${joined}${tail},${post.join(',')}[out]`);
+  }
   return parts.join(';');
 }
 
@@ -232,6 +244,45 @@ function buildAnalysisArgs(p) {
     '-progress', 'pipe:1', '-stats_period', '0.5', '-'];
 }
 
+
+/** Graphe pour la forme d'onde de sortie (6 canaux, gains neutres). */
+function buildWaveformArgs({ input, audioIndex, sourceChannels, layout, options }) {
+  const zero = {}; LAYOUTS[layout].channels.forEach((c) => { zero[c] = 0; });
+  const graph = buildFilterGraph({ audioIndex, sourceChannels: Math.min(sourceChannels, 3), layout, gains: zero,
+    options: Object.assign({}, options, { dialogueBoostDb: 0 }), formatId: 'ac3', waveform: true });
+  return ['-v', 'error', '-nostdin', '-i', input, '-filter_complex', graph, '-map', '[out]', '-f', 's16le', '-'];
+}
+
+/**
+ * Échantillon de test sur [inT, inT+len] : MKV au vrai format (vidéo basse définition pour la synchro)
+ * + aperçu stéréo AAC pour l'écoute dans l'application.
+ */
+function buildSampleArgs(p, inT, len, sampleOut, previewOut) {
+  const F = FORMATS[p.formatId];
+  const src = p.probe.audio[p.audioIndex];
+  const target = (p.options && p.options.loudness) || DEFAULT_OPTIONS.loudness;
+  const graph = buildFilterGraph({
+    audioIndex: p.audioIndex, sourceChannels: Math.min(src.channels, 3), layout: p.layout, gains: p.gains,
+    options: p.options, formatId: p.formatId, finalLoudnorm: loudnormFilter(target, p.measured), previewDownmix: true,
+  });
+  const a = ['-hide_banner', '-y', '-nostdin', '-ss', String(inT), '-t', String(len), '-i', p.input, '-filter_complex', graph];
+  // sortie 1 : MKV de test
+  if (p.probe.video) a.push('-map', '0:v:0', '-vf', 'scale=-2:360:flags=fast_bilinear,format=yuv420p', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '32');
+  a.push('-map', '[out]', ...F.codecArgs.map((x) => (x === '-c:a' ? '-c:a:0' : x === '-b:a' ? '-b:a:0' : x === '-ar' ? '-ar:a:0' : x === '-strict' ? '-strict:a:0' : x)));
+  a.push('-metadata:s:a:0', `title=${F.trackTitle(p.layout)} (échantillon)`, '-f', 'matroska', sampleOut);
+  // sortie 2 : aperçu stéréo
+  a.push('-map', '[prev]', '-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-f', 'ipod', previewOut);
+  return a;
+}
+
+/** Analyse loudnorm limitée à la zone de l'échantillon. */
+function buildSampleAnalysisArgs(p, inT, len) {
+  const args = buildAnalysisArgs(p);
+  const i = args.indexOf('-i');
+  args.splice(i, 0, '-ss', String(inT), '-t', String(len));
+  return args;
+}
+
 function parseLoudnormJson(stderr) {
   const i = stderr.lastIndexOf('{');
   const j = stderr.lastIndexOf('}');
@@ -240,4 +291,4 @@ function parseLoudnormJson(stderr) {
 }
 
 module.exports = { LAYOUTS, CHANNEL_INFO, FORMATS, LOUDNESS_TARGETS, DEFAULT_OPTIONS, defaultGains, describeChain,
-  buildFilterGraph, buildEncodeArgs, buildAnalysisArgs, loudnormFilter, parseLoudnormJson, estimateSize, dbToLin };
+  buildFilterGraph, buildEncodeArgs, buildAnalysisArgs, buildWaveformArgs, buildSampleArgs, buildSampleAnalysisArgs, loudnormFilter, parseLoudnormJson, estimateSize, dbToLin };

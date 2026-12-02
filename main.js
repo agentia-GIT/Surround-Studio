@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, net } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -46,7 +46,7 @@ app.on('window-all-closed', () => { if (currentJob) currentJob.kill(); app.quit(
 const send = (ch, payload) => { if (win && !win.isDestroyed()) win.webContents.send(ch, payload); };
 
 // ---------- Utilitaires ----------
-function runCollect(bin, args, onLine) {
+function runCollect(bin, args, onLine, opts = {}) {
   return new Promise((resolve, reject) => {
     const p = spawn(bin, args, { windowsHide: true });
     let err = '';
@@ -60,7 +60,7 @@ function runCollect(bin, args, onLine) {
     p.stderr.on('data', (d) => { err += d; if (err.length > 400000) err = err.slice(-200000); });
     p.on('error', reject);
     p.on('close', (code, sig) => resolve({ code, sig, err }));
-    currentJob = p;
+    if (opts.job) currentJob = p;
   });
 }
 
@@ -83,8 +83,7 @@ ipcMain.handle('app:info', async () => {
     });
     ok = /\bac3\b/.test(enc) && /\bdca\b/.test(enc) && /\btruehd\b/.test(enc);
   } catch (e) { ok = false; }
-  currentJob = null;
-  return { ffmpeg: FFMPEG(), ok, version, engine: JSON.parse(JSON.stringify({ formats: E.FORMATS, layouts: E.LAYOUTS, loudness: E.LOUDNESS_TARGETS })) };
+  return { build: buildNumber(), ffmpeg: FFMPEG(), ok, version, engine: JSON.parse(JSON.stringify({ formats: E.FORMATS, layouts: E.LAYOUTS, loudness: E.LOUDNESS_TARGETS })) };
 });
 
 ipcMain.handle('dialog:open', async () => {
@@ -108,30 +107,74 @@ ipcMain.handle('media:probe', async (_e, file) => {
 
 ipcMain.handle('shell:reveal', (_e, file) => shell.showItemInFolder(file));
 
-// Forme d'onde : décodage mono/stéréo 4 kHz, pics min/max par colonne
-ipcMain.handle('media:waveform', (_e, { file, audioIndex, channels, duration }) => new Promise((resolve, reject) => {
-  const ch = channels === 1 ? 1 : 2; const sr = 4000; const BUCKETS = 4000;
-  const per = Math.max(1, Math.ceil((duration * sr) / BUCKETS));
-  const mn = [new Float32Array(BUCKETS + 2), new Float32Array(BUCKETS + 2)];
-  const mx = [new Float32Array(BUCKETS + 2), new Float32Array(BUCKETS + 2)];
+// ---------- Pics de forme d'onde (min/max par colonne) ----------
+function makePeaks(ch, totalFrames, buckets) {
+  const per = Math.max(1, Math.ceil(totalFrames / buckets));
+  const mn = []; const mx = [];
+  for (let c = 0; c < ch; c++) { mn.push(new Float32Array(buckets + 2)); mx.push(new Float32Array(buckets + 2)); }
   let frame = 0; let carry = Buffer.alloc(0);
-  const p = spawn(FFMPEG(), ['-v', 'error', '-nostdin', '-i', file, '-map', `0:a:${audioIndex}`, '-ac', String(ch), '-ar', String(sr), '-f', 's16le', '-'], { windowsHide: true });
-  p.stdout.on('data', (chunk) => {
-    const buf = carry.length ? Buffer.concat([carry, chunk]) : chunk;
-    const fsz = 2 * ch; const n = Math.floor(buf.length / fsz);
-    for (let i = 0; i < n; i++) {
-      const b = Math.min(BUCKETS, Math.floor(frame / per));
-      for (let c = 0; c < ch; c++) {
-        const v = buf.readInt16LE(i * fsz + c * 2) / 32768;
-        if (v < mn[c][b]) mn[c][b] = v; if (v > mx[c][b]) mx[c][b] = v;
+  return {
+    push(chunk) {
+      const buf = carry.length ? Buffer.concat([carry, chunk]) : chunk;
+      const fsz = 2 * ch; const n = Math.floor(buf.length / fsz);
+      for (let i = 0; i < n; i++) {
+        const b = Math.min(buckets, Math.floor(frame / per));
+        for (let c = 0; c < ch; c++) {
+          const v = buf.readInt16LE(i * fsz + c * 2) / 32768;
+          if (v < mn[c][b]) mn[c][b] = v;
+          if (v > mx[c][b]) mx[c][b] = v;
+        }
+        frame++;
       }
-      frame++;
-    }
-    carry = buf.subarray(n * fsz);
-  });
-  p.on('error', reject);
-  p.on('close', () => resolve({ channels: ch, buckets: Math.min(BUCKETS, Math.ceil(frame / per)) || 1,
-    min: mn.slice(0, ch).map((a) => Array.from(a)), max: mx.slice(0, ch).map((a) => Array.from(a)) }));
+      carry = buf.subarray(n * fsz);
+    },
+    result() {
+      const B = Math.min(buckets, Math.ceil(frame / per)) || 1;
+      return { channels: ch, buckets: B, min: mn.map((a) => Array.from(a.subarray(0, B))), max: mx.map((a) => Array.from(a.subarray(0, B))) };
+    },
+  };
+}
+const bucketsFor = (duration) => Math.min(24000, Math.max(2000, Math.ceil(duration * 4)));
+
+// ---------- Fichiers temporaires ----------
+const tempFiles = new Set();
+const tmpName = (name) => { const p = path.join(os.tmpdir(), `surround-${process.pid}-${Date.now()}-${name}`); tempFiles.add(p); return p; };
+app.on('will-quit', () => { tempFiles.forEach((f) => { try { fs.unlinkSync(f); } catch (e) { /* ignore */ } }); });
+
+// Démux de toutes les pistes audio : aperçu AAC (écoute) + forme d'onde, piste par piste
+let demuxGen = 0; let demuxProc = null;
+ipcMain.handle('media:demux', async (_e, { file, tracks, duration, gen }) => {
+  demuxGen = gen; if (demuxProc) { try { demuxProc.kill(); } catch (e) { /* ignore */ } }
+  for (const t of tracks) {
+    if (demuxGen !== gen) return false;
+    const ch = t.channels === 1 ? 1 : 2; const preview = tmpName(`src${t.index}.m4a`);
+    const peaks = makePeaks(ch, duration * 4000, bucketsFor(duration));
+    const args = ['-v', 'error', '-nostdin', '-i', file,
+      '-map', `0:a:${t.index}`, '-vn', '-ac', '2', '-c:a', 'aac', '-b:a', '96k', '-ar', '48000', '-f', 'ipod', preview,
+      '-map', `0:a:${t.index}`, '-ac', String(ch), '-ar', '4000', '-f', 's16le', '-'];
+    const ok = await new Promise((resolve) => {
+      const p = spawn(FFMPEG(), args, { windowsHide: true }); demuxProc = p;
+      p.stdout.on('data', (d) => peaks.push(d));
+      p.stderr.on('data', () => {});
+      p.on('error', () => resolve(false)); p.on('close', (code) => resolve(code === 0));
+    });
+    if (demuxGen !== gen) return false;
+    send('demux:track', { gen, index: t.index, ok, wave: ok ? peaks.result() : null, previewUrl: ok ? pathToFileURL(preview).href : null });
+  }
+  return true;
+});
+
+// Forme d'onde de la sortie : 6 canaux traités avec gains neutres (l'interface applique ensuite les dB)
+let outWaveProc = null;
+ipcMain.handle('media:waveformOut', (_e, p) => new Promise((resolve) => {
+  if (outWaveProc) { try { outWaveProc.kill(); } catch (e) { /* ignore */ } }
+  const ch = E.LAYOUTS[p.layout].channels.length;
+  const peaks = makePeaks(ch, p.duration * 4000, bucketsFor(p.duration));
+  const proc = spawn(FFMPEG(), E.buildWaveformArgs(p), { windowsHide: true }); outWaveProc = proc;
+  proc.stdout.on('data', (d) => peaks.push(d));
+  proc.stderr.on('data', () => {});
+  proc.on('error', () => resolve(null));
+  proc.on('close', (code, sig) => resolve(code === 0 ? peaks.result() : null));
 }));
 
 // Proxy de prévisualisation (sans piste audio) quand Chromium ne sait pas lire le codec
@@ -139,7 +182,6 @@ ipcMain.handle('media:proxy', async (_e, file) => {
   const out = path.join(os.tmpdir(), `surround-proxy-${Date.now()}.mp4`);
   const r = await runCollect(FFMPEG(), ['-hide_banner', '-y', '-nostdin', '-i', file, '-map', '0:v:0', '-an', '-sn', '-vf', 'scale=-2:540:flags=fast_bilinear,format=yuv420p',
     '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '30', '-g', '12', '-movflags', '+faststart', out]);
-  currentJob = null;
   if (r.code !== 0) throw new Error('Proxy de prévisualisation impossible :\n' + r.err.slice(-300));
   return pathToFileURL(out).href;
 });
@@ -154,7 +196,6 @@ ipcMain.handle('estimate:sample', async (_e, p) => {
   args.splice(i, 0, '-ss', String(ss), '-t', String(len));
   args.splice(args.indexOf(out), 0, '-f', 'matroska');
   const r = await runCollect(FFMPEG(), args.filter((a) => a !== 'pipe:1' && a !== '-progress' && a !== '-stats_period' && a !== '0.5'));
-  currentJob = null;
   if (r.code !== 0) return null;
   const size = fs.statSync(out).size; fs.unlink(out, () => {});
   return (size * 8) / len / 1000;
@@ -170,7 +211,7 @@ ipcMain.handle('job:start', async (_e, p) => {
     const useLoud = E.LOUDNESS_TARGETS[(p.options && p.options.loudness) || 'atsc'].I !== null;
     if (useLoud) {
       send('job:progress', { phase: 'Analyse du loudness', value: 0 });
-      const a = await runCollect(FFMPEG(), E.buildAnalysisArgs(p), progressParser(total, (v) => send('job:progress', { phase: 'Analyse du loudness', value: v * 0.3 })));
+      const a = await runCollect(FFMPEG(), E.buildAnalysisArgs(p), progressParser(total, (v) => send('job:progress', { phase: 'Analyse du loudness', value: v * 0.3 })), { job: true });
       if (currentJob && currentJob.killed) cancelled = true;
       if (cancelled) throw new Error('cancelled');
       if (a.code !== 0) throw new Error('Analyse impossible :\n' + a.err.slice(-500));
@@ -180,7 +221,7 @@ ipcMain.handle('job:start', async (_e, p) => {
     const args = E.buildEncodeArgs({ ...p, measured });
     args.splice(args.length - 1, 1, '-f', 'matroska', tmp);
     const base = useLoud ? 0.3 : 0;
-    const r = await runCollect(FFMPEG(), args, progressParser(total, (v) => send('job:progress', { phase: 'Encodage et remux MKV', value: base + v * (1 - base) })));
+    const r = await runCollect(FFMPEG(), args, progressParser(total, (v) => send('job:progress', { phase: 'Encodage et remux MKV', value: base + v * (1 - base) })), { job: true });
     if (currentJob && currentJob.killed) cancelled = true;
     if (cancelled) throw new Error('cancelled');
     if (r.code !== 0) throw new Error('Encodage impossible :\n' + r.err.slice(-700));
@@ -200,6 +241,147 @@ ipcMain.handle('job:start', async (_e, p) => {
     if (e.message === 'cancelled') return { ok: false, cancelled: true };
     return { ok: false, error: e.message };
   }
+});
+
+// Échantillon de test sur une zone choisie : MKV au vrai format + aperçu stéréo pour l'écoute
+ipcMain.handle('job:sample', async (_e, p) => {
+  const { inT, len } = p; const preview = tmpName('sample.m4a'); const tmp = p.sampleOut + '.part';
+  try {
+    let measured = null;
+    const useLoud = E.LOUDNESS_TARGETS[(p.options && p.options.loudness) || 'atsc'].I !== null;
+    if (useLoud) {
+      send('job:progress', { phase: 'Échantillon : analyse', value: 0 });
+      const a = await runCollect(FFMPEG(), E.buildSampleAnalysisArgs(p, inT, len), progressParser(len, (v) => send('job:progress', { phase: 'Échantillon : analyse', value: v * 0.3 })), { job: true });
+      if (currentJob && currentJob.killed) throw new Error('cancelled');
+      if (a.code !== 0) throw new Error('Analyse impossible :\n' + a.err.slice(-500));
+      measured = E.parseLoudnormJson(a.err);
+    }
+    const args = E.buildSampleArgs({ ...p, measured }, inT, len, tmp, preview);
+    args.splice(1, 0, '-progress', 'pipe:1', '-stats_period', '0.5');
+    const base = useLoud ? 0.3 : 0;
+    const r = await runCollect(FFMPEG(), args, progressParser(len, (v) => send('job:progress', { phase: 'Échantillon : encodage', value: base + v * (1 - base) })), { job: true });
+    if (currentJob && currentJob.killed) throw new Error('cancelled');
+    if (r.code !== 0) throw new Error('Échantillon impossible :\n' + r.err.slice(-700));
+    fs.renameSync(tmp, p.sampleOut); currentJob = null;
+    return { ok: true, sampleOut: p.sampleOut, size: fs.statSync(p.sampleOut).size, previewUrl: pathToFileURL(preview).href };
+  } catch (e) {
+    currentJob = null; try { fs.unlinkSync(tmp); } catch (x) { /* ignore */ }
+    return e.message === 'cancelled' ? { ok: false, cancelled: true } : { ok: false, error: e.message };
+  }
+});
+
+// ---------- Mises à jour : application (app.asar) et FFmpeg (BtbN) ----------
+const REPO = 'agentia-GIT/Surround-Studio';
+const FF_ASSET = 'ffmpeg-master-latest-win64-gpl.zip';
+const UA = { 'User-Agent': 'SurroundStudio-Updater', Accept: 'application/vnd.github+json' };
+function buildNumber() {
+  try { return Number(JSON.parse(fs.readFileSync(path.join(__dirname, 'build-info.json'), 'utf8')).build) || 0; } catch (e) { return 0; }
+}
+const codecDir = () => path.dirname(FFMPEG());
+const ffStampFile = () => path.join(codecDir(), 'ffmpeg-update.json');
+async function ghJson(url) {
+  const r = await net.fetch(url, { headers: UA });
+  if (!r.ok) throw new Error(`GitHub a répondu ${r.status}`);
+  return r.json();
+}
+async function download(url, dest, onProgress) {
+  const r = await net.fetch(url, { headers: { 'User-Agent': UA['User-Agent'] } });
+  if (!r.ok) throw new Error(`Téléchargement refusé (${r.status})`);
+  const total = Number(r.headers.get('content-length')) || 0;
+  const out = fs.createWriteStream(dest); const reader = r.body.getReader(); let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read(); if (done) break;
+    await new Promise((res, rej) => out.write(value, (e) => (e ? rej(e) : res())));
+    got += value.length; if (onProgress) onProgress(total ? got / total : 0);
+  }
+  await new Promise((res) => out.end(res));
+  return got;
+}
+async function latestApp() {
+  const rel = await ghJson(`https://api.github.com/repos/${REPO}/releases/latest`);
+  const m = /build-(\d+)/.exec(rel.tag_name || '');
+  const asset = (rel.assets || []).find((a) => a.name === 'app.asar');
+  return { build: m ? Number(m[1]) : 0, tag: rel.tag_name, asset };
+}
+async function latestFfmpeg() {
+  const rel = await ghJson('https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest');
+  const asset = (rel.assets || []).find((a) => a.name === FF_ASSET);
+  if (!asset) throw new Error('Archive FFmpeg introuvable');
+  return asset;
+}
+function ffStamp() { try { return JSON.parse(fs.readFileSync(ffStampFile(), 'utf8')); } catch (e) { return null; } }
+
+ipcMain.handle('update:check', async () => {
+  const out = { win: process.platform === 'win32', packaged: app.isPackaged, app: { current: buildNumber() }, ffmpeg: {} };
+  try {
+    const l = await latestApp();
+    out.app.latest = l.build; out.app.tag = l.tag; out.app.available = !!l.asset && l.build > out.app.current && out.packaged && out.win;
+  } catch (e) { out.app.error = e.message; }
+  try {
+    const a = await latestFfmpeg(); const st = ffStamp();
+    out.ffmpeg.latestDate = a.updated_at; out.ffmpeg.size = a.size; out.ffmpeg.currentDate = st ? st.updated_at : null;
+    out.ffmpeg.available = out.win && (!st || new Date(st.updated_at) < new Date(a.updated_at));
+    out.ffmpeg.unknown = !st;
+  } catch (e) { out.ffmpeg.error = e.message; }
+  try {
+    const r = await runCollect(FFMPEG(), ['-version']);
+    out.ffmpeg.version = (/ffmpeg version (\S+)/.exec(r.err) || [])[1] || '';
+  } catch (e) { out.ffmpeg.version = ''; }
+  return out;
+});
+
+ipcMain.handle('update:app', async () => {
+  try {
+    if (!app.isPackaged || process.platform !== 'win32') throw new Error('Mise à jour disponible uniquement dans l’application Windows installée.');
+    const l = await latestApp();
+    if (!l.asset) throw new Error('Aucun correctif publié.');
+    let dest = path.join(process.resourcesPath, 'app.asar.new');
+    const prog = (v) => send('update:progress', { what: 'app', value: v });
+    try { await download(l.asset.browser_download_url, dest, prog); } catch (e) {
+      if (e.code === 'EACCES' || e.code === 'EPERM') { dest = tmpName('app.asar.new'); await download(l.asset.browser_download_url, dest, prog); } else throw e;
+    }
+    if (fs.statSync(dest).size !== l.asset.size) throw new Error('Téléchargement incomplet.');
+    const code = `process.noAsar=true;const fs=require('fs'),cp=require('child_process');
+const [pid,src,dst,exe]=process.argv.slice(1);
+const alive=(p)=>{try{process.kill(+p,0);return true}catch(e){return false}};
+const wait=(ms)=>new Promise((r)=>setTimeout(r,ms));
+(async()=>{for(let i=0;i<300&&alive(pid);i++)await wait(200);
+for(let i=0;i<60;i++){try{fs.copyFileSync(src,dst);try{fs.unlinkSync(src)}catch(e){}break}catch(e){await wait(300)}}
+cp.spawn(exe,[],{detached:true,stdio:'ignore'}).unref();})();`;
+    const target = path.join(process.resourcesPath, 'app.asar');
+    spawn(process.execPath, ['-e', code, String(process.pid), dest, target, process.execPath], { detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }).unref();
+    setTimeout(() => app.quit(), 600);
+    return { ok: true, build: l.build };
+  } catch (e) { return { ok: false, error: e.message }; }
+});
+
+ipcMain.handle('update:ffmpeg', async () => {
+  const work = path.join(os.tmpdir(), `surround-ffupd-${Date.now()}`);
+  try {
+    if (process.platform !== 'win32') throw new Error('Mise à jour de FFmpeg disponible uniquement sous Windows.');
+    if (currentJob) throw new Error('Une conversion est en cours.');
+    const asset = await latestFfmpeg();
+    fs.mkdirSync(work, { recursive: true });
+    const zip = path.join(work, 'ffmpeg.zip');
+    await download(asset.browser_download_url, zip, (v) => send('update:progress', { what: 'ffmpeg', value: v * 0.9 }));
+    send('update:progress', { what: 'ffmpeg', value: 0.92, phase: 'Extraction' });
+    const x = await runCollect('tar', ['-xf', zip, '-C', work]);
+    if (x.code !== 0) throw new Error('Extraction impossible :\n' + x.err.slice(-300));
+    const find = (dir, name) => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, e.name);
+        if (e.isDirectory()) { const r = find(p, name); if (r) return r; } else if (e.name.toLowerCase() === name) return p;
+      }
+      return null;
+    };
+    const ff = find(work, 'ffmpeg.exe'); const fp = find(work, 'ffprobe.exe');
+    if (!ff || !fp) throw new Error('ffmpeg.exe introuvable dans l’archive.');
+    fs.mkdirSync(codecDir(), { recursive: true });
+    fs.copyFileSync(ff, path.join(codecDir(), 'ffmpeg.exe')); fs.copyFileSync(fp, path.join(codecDir(), 'ffprobe.exe'));
+    fs.writeFileSync(ffStampFile(), JSON.stringify({ updated_at: asset.updated_at, installed: new Date().toISOString() }));
+    send('update:progress', { what: 'ffmpeg', value: 1 });
+    return { ok: true };
+  } catch (e) { return { ok: false, error: e.message }; } finally { try { fs.rmSync(work, { recursive: true, force: true }); } catch (e) { /* ignore */ } }
 });
 
 ipcMain.handle('job:cancel', () => { if (currentJob) { currentJob.kill(); } return true; });

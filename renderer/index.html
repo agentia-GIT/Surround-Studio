@@ -15,9 +15,15 @@
   <button id="btnOpen" class="btn ghost nodrag"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Ouvrir une vidéo</button>
   <div id="fileChip" class="chip hidden nodrag"></div>
   <div class="spacer"></div>
+  <button id="btnUpdate" class="iconbtn nodrag" title="Mises à jour (application et FFmpeg)"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 1-15.5 6.2M3 12A9 9 0 0 1 18.5 5.8M18 2v4h-4M6 22v-4h4"/></svg><i id="updDot" class="dot-badge hidden"></i></button>
   <div id="engineState" class="pill nodrag">FFmpeg…</div>
 </header>
 
+<div id="updPanel" class="popover hidden">
+  <div class="pop-head"><b>Mises à jour</b><button class="btn ghost small" id="updRefresh">Vérifier</button></div>
+  <div class="upd-row" id="updApp"></div>
+  <div class="upd-row" id="updFf"></div>
+</div>
 <main id="app">
   <section class="panel stage" id="stagePanel">
     <div class="video-wrap" id="videoWrap">
@@ -81,6 +87,7 @@
       <button id="btnBrowse" class="btn ghost">Parcourir</button>
     </div>
     <button id="btnConvert" class="btn primary big" disabled>Convertir et remuxer</button>
+    <button id="btnTest2" class="btn ghost big sm2" disabled title="Convertit seulement la zone sélectionnée sur la timeline">Tester un échantillon (sélection)</button>
     <div id="jobBox" class="job hidden">
       <div class="job-top"><span id="jobPhase">…</span><span id="jobPct">0 %</span></div>
       <div class="progress"><i id="jobBar"></i></div>
@@ -91,26 +98,30 @@
 
   <section class="panel timeline" id="timelinePanel">
     <div class="tl-head">
-      <h3>Piste audio source</h3>
+      <h3>Table de montage</h3>
       <div id="srcInfo" class="src-info"></div>
       <div class="spacer"></div>
-      <label class="select-mini hidden" id="trackSelWrap">Piste <select id="trackSel"></select></label>
+      <div class="selbar" id="selBar">
+        <button class="btn ghost small" id="btnSetIn" title="Début de sélection à la tête de lecture (I)">[ I</button>
+        <button class="btn ghost small" id="btnSetOut" title="Fin de sélection à la tête de lecture (O)">O ]</button>
+        <span id="selInfo" class="sel-info">Glissez sur les pistes pour sélectionner</span>
+        <button class="btn ghost small hidden" id="btnClearSel" title="Effacer la sélection (Échap)">✕</button>
+        <button class="btn small accent" id="btnTest" disabled>Tester l’échantillon</button>
+        <div class="ab hidden" id="abBox"><button class="seg sel" data-ab="src">Source</button><button class="seg" data-ab="conv">Converti</button></div>
+        <button class="btn ghost small hidden" id="btnRevealSample">Dossier</button>
+      </div>
       <div class="zoom"><button class="tbtn sm" id="zOut" title="Zoom −">−</button><span id="zLabel">1×</span><button class="tbtn sm" id="zIn" title="Zoom +">+</button><button class="tbtn sm" id="zFit" title="Ajuster">⤢</button></div>
     </div>
-    <div class="tl-body">
-      <div class="lanes-label" id="lanesLabel"></div>
-      <div class="tl-scroll" id="tlScroll">
-        <div class="tl-inner" id="tlInner">
+    <div class="tl-scroll" id="tlScroll">
+      <div class="tl-content" id="tlContent">
+        <div class="g-col" id="gCol"></div>
+        <div class="t-col" id="tCol">
           <canvas id="tlCanvas"></canvas>
+          <div class="sel-region hidden" id="selRegion"><i class="h l"></i><i class="h r"></i></div>
           <div class="playhead" id="playhead"><i></i></div>
         </div>
       </div>
     </div>
-  </section>
-
-  <section class="panel tracks" id="tracksPanel">
-    <div class="tr-head"><h3>Pistes de sortie</h3><span id="trackTitle" class="muted"></span><div class="spacer"></div><button class="btn ghost small" id="btnResetGains">Réinitialiser les gains</button></div>
-    <div class="strips" id="strips"><div class="empty">Ouvrez une vidéo puis choisissez un format pour afficher les canaux et leurs réglages.</div></div>
   </section>
 </main>
 <script src="app.js"></script>

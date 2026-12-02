@@ -1,4 +1,6 @@
-node_modules/
+node_modules
 dist/
 codec/
 *.part
+tests/*.mp4
+build-info.json

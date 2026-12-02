@@ -1,38 +1,46 @@
 'use strict';
 /* Surround Studio — interface (processus de rendu) */
 const $ = (id) => document.getElementById(id);
+const RULER = 24; const SEC = 20; const ROW_SRC = 44; const ROW_OUT = 29; const GUTTER = 252; const MAX_SEL = 120;
 const S = {
-  eng: null, media: null, audioIndex: 0, wave: null, formatId: 'ac3', layout: '5.1',
-  gains: {}, speed: 1, loop: false, zoom: 1, outPath: '', busy: false, losslessKbps: null, estToken: 0,
+  eng: null, media: null, convIndex: 0, mute: [], waves: [], audios: [], outWave: null, formatId: 'ac3', layout: '5.1',
+  gains: {}, loop: false, zoom: 1, outPath: '', busy: false, losslessKbps: null, estToken: 0, gen: 0, owGen: 0,
+  sel: null, sample: null, sampleAudio: null, ab: 'src', stopAtB: false, upd: null,
 };
 const video = $('video');
-const FIN_SPEEDS = [0.25, 0.5, 1, 2, 4];
 
 // ---------- Utilitaires ----------
 const fmtSize = (b) => (b >= 1e9 ? (b / 1e9).toFixed(2) + ' Go' : (b / 1e6).toFixed(1) + ' Mo');
 const pad = (n, l = 2) => String(n).padStart(l, '0');
-function timecode(t, fps) {
-  fps = Math.round(fps || 25); t = Math.max(0, t || 0);
-  const total = Math.floor(t); const f = Math.min(fps - 1, Math.floor((t - total) * fps + 1e-4));
-  return `${pad(Math.floor(total / 3600))}:${pad(Math.floor(total / 60) % 60)}:${pad(total % 60)}:${pad(f)}`;
+function timecode(t, f) {
+  f = Math.round(f || 25); t = Math.max(0, t || 0);
+  const total = Math.floor(t); const fr = Math.min(f - 1, Math.floor((t - total) * f + 1e-4));
+  return `${pad(Math.floor(total / 3600))}:${pad(Math.floor(total / 60) % 60)}:${pad(total % 60)}:${pad(fr)}`;
 }
 const fps = () => (S.media && S.media.video ? S.media.video.fps : 25);
-const srcCh = () => (S.media ? S.media.audio[S.audioIndex].channels : 2);
-const srcType = () => (srcCh() === 1 ? 'mono' : 'stéréo');
+const srcCh = () => (S.media ? S.media.audio[S.convIndex].channels : 2);
+const fmtDb = (v) => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(1).replace('.', ',') + ' dB';
+const CHECK = '<svg viewBox="0 0 24 24"><path d="M5 12l5 5L20 7"/></svg>';
 
 // ---------- Initialisation ----------
 (async function init() {
-  S.eng = await window.api.info();
-  const pill = $('engineState');
-  pill.textContent = S.eng.ok ? `FFmpeg ${S.eng.version.split('-')[0]} prêt` : 'FFmpeg introuvable (dossier codec)';
-  pill.classList.add(S.eng.ok ? 'ok' : 'bad');
-  buildFormats();
-  fillLoudness();
-  bind();
+  await refreshInfo();
+  buildFormats(); fillLoudness(); bind();
   window.api.onProgress(({ phase, value }) => {
     $('jobPhase').textContent = phase; $('jobPct').textContent = Math.round(value * 100) + ' %'; $('jobBar').style.width = value * 100 + '%';
   });
+  window.api.onDemux(onDemuxTrack);
+  window.api.onUpdateProgress(onUpdateProgress);
+  setTimeout(() => checkUpdates(true), 2500);
 })();
+
+async function refreshInfo() {
+  S.eng = await window.api.info();
+  const pill = $('engineState');
+  pill.className = 'pill nodrag ' + (S.eng.ok ? 'ok' : 'bad');
+  pill.textContent = S.eng.ok ? `FFmpeg ${S.eng.version.split('-')[0]} prêt` : 'FFmpeg introuvable (dossier codec)';
+  pill.title = `Application · build ${S.eng.build}`;
+}
 
 function fillLoudness() {
   const sel = $('optLoud');
@@ -41,7 +49,6 @@ function fillLoudness() {
 }
 
 // ---------- Format de sortie ----------
-const CHECK = '<svg viewBox="0 0 24 24"><path d="M5 12l5 5L20 7"/></svg>';
 function buildFormats() {
   const box = $('formats'); box.innerHTML = '';
   ['ac3', 'dts', 'truehd'].forEach((id) => {
@@ -54,41 +61,28 @@ function buildFormats() {
   });
   renderLayoutRow();
 }
-
 function selectFormat(id) {
-  S.formatId = id; const f = S.eng.engine.formats[id];
-  if (!f.layouts.includes(S.layout)) S.layout = f.layouts[0];
+  S.formatId = id;
   document.querySelectorAll('.fmt').forEach((b) => b.classList.toggle('sel', b.dataset.id === id));
-  S.losslessKbps = null;
-  renderLayoutRow(); resetGains(); renderStrips(); updateEstimate(); suggestOutput(); measureLossless();
+  S.losslessKbps = null; invalidateSample();
+  updateEstimate(); suggestOutput(); measureLossless(); rebuildTimeline();
 }
-
 function renderLayoutRow() {
-  const f = S.eng.engine.formats[S.formatId]; const row = $('layoutRow'); row.innerHTML = '<span class="lbl">Disposition</span>';
-  ['5.1'].forEach((l) => {
-    const b = document.createElement('button'); b.className = 'seg' + (l === S.layout ? ' sel' : ''); b.textContent = l;
-    const ok = f.layouts.includes(l); b.disabled = !ok;
-    if (!ok) b.title = (f.layoutsUnavailable && f.layoutsUnavailable[l]) || `${f.short} n’est pas proposé en ${l}`;
-    b.onclick = () => { S.layout = l; renderLayoutRow(); resetGains(); renderStrips(); updateEstimate(); };
-    row.appendChild(b);
-  });
+  const row = $('layoutRow'); row.innerHTML = '<span class="lbl">Disposition</span>';
+  const b = document.createElement('button'); b.className = 'seg sel'; b.textContent = '5.1'; row.appendChild(b);
 }
 
-function resetGains() {
-  S.gains = S.media ? window.EngineClientDefaults(srcCh(), S.layout) : {};
+// Gains par défaut (miroir de engine.defaultGains)
+function defaultGains(ch) {
+  const base = ch === 1 ? { FL: -6, FR: -6, FC: 0, LFE: -3, SL: -12, SR: -12 } : { FL: 0, FR: 0, FC: 0, LFE: 0, SL: -2, SR: -2 };
+  return { ...base };
 }
-// Gains par défaut (miroir de engine.defaultGains, évite un aller-retour IPC)
-window.EngineClientDefaults = (ch, layout) => {
-  const mono = ch === 1;
-  const base = mono ? { FL: -6, FR: -6, FC: 0, LFE: -3, SL: -12, SR: -12, BL: -15, BR: -15 } : { FL: 0, FR: 0, FC: 0, LFE: 0, SL: -2, SR: -2, BL: -5, BR: -5 };
-  const out = {}; S.eng.engine.layouts[layout].channels.forEach((c) => { out[c] = base[c]; }); return out;
-};
+function resetGains() { S.gains = S.media ? defaultGains(srcCh()) : {}; }
 
 const CH = {
-  FL: ['L', 'Avant gauche', 'Musique, effets larges'], FR: ['R', 'Avant droite', 'Musique, effets larges'],
-  FC: ['C', 'Centre', 'Dialogues'], LFE: ['LFE', 'Basses fréquences', 'Caisson 20–120 Hz'],
-  SL: ['Ls', 'Surround gauche', 'Ambiance latérale'], SR: ['Rs', 'Surround droit', 'Ambiance latérale'],
-  BL: ['Lrs', 'Surround arrière G', 'Précision arrière'], BR: ['Rrs', 'Surround arrière D', 'Précision arrière'],
+  FL: ['L', 'Avant G', 'Avant gauche', 'Musique, effets larges'], FR: ['R', 'Avant D', 'Avant droite', 'Musique, effets larges'],
+  FC: ['C', 'Centre', 'Centre', 'Dialogues'], LFE: ['LFE', 'Basses', 'Basses fréquences', 'Caisson 20–120 Hz'],
+  SL: ['Ls', 'Surr. G', 'Surround gauche', 'Ambiance latérale'], SR: ['Rs', 'Surr. D', 'Surround droit', 'Ambiance latérale'],
 };
 function procText(c) {
   const mono = srcCh() === 1; const boost = +$('optBoost').value;
@@ -96,56 +90,30 @@ function procText(c) {
     case 'FC': return `Passe-haut 80 Hz · anti-boue 250 Hz −1,5 dB · présence 3 kHz +3 dB · compresseur 3:1${$('optAuto').checked ? ' · nivellement voix' : ''} · +${boost} dB · limiteur −1 dBFS`;
     case 'FL': case 'FR': return mono ? 'Pseudo-stéréo décorrélée (retards 11/17 ms) · passe-haut 150 Hz' : 'Extraction du centre (−25 %) · creux 2,5 kHz −1,5 dB';
     case 'LFE': return 'Somme mono · passe-bas 120 Hz (2×) · passe-haut 20 Hz';
-    case 'SL': case 'SR': return mono ? 'Ambiance par écho 40/70 ms · passe-haut 100 Hz · passe-bas 9 kHz' : 'Différence L−R (phase opposée) · passe-haut 100 Hz · retard 12 ms';
-    default: return mono ? 'Ambiance diffuse écho 60/90 ms · passe-haut 120 Hz · passe-bas 8 kHz' : 'Différence L−R · passe-haut 120 Hz · retard 25 ms';
+    default: return mono ? 'Ambiance par écho 40/70 ms · passe-haut 100 Hz · passe-bas 9 kHz' : 'Différence L−R (phase opposée) · passe-haut 100 Hz · retard 12 ms';
   }
 }
-function renderStrips() {
-  const box = $('strips');
-  if (!S.media) return;
-  const f = S.eng.engine.formats[S.formatId]; const L = S.eng.engine.layouts[S.layout];
-  $('trackTitle').textContent = `${f.label} · ${S.layout} · source ${srcType()}`;
-  box.innerHTML = '';
-  L.channels.forEach((c) => {
-    const [short, long, role] = CH[c];
-    const d = document.createElement('div'); d.className = 'strip' + (c === 'FC' ? ' center' : c === 'LFE' ? ' lfe' : '');
-    const val = S.gains[c];
-    d.innerHTML = `<div class="top"><span class="ch">${short}</span><div><div class="nm">${long}</div><div class="rl">${role}</div></div></div>
-      <div class="g"><input type="range" min="-20" max="12" step="0.5" value="${val}"><output>${fmtDb(val)}</output></div>
-      <div class="proc">${procText(c)}</div>`;
-    const r = d.querySelector('input'); const o = d.querySelector('output');
-    r.oninput = () => { S.gains[c] = +r.value; o.textContent = fmtDb(+r.value); };
-    r.ondblclick = () => { const def = window.EngineClientDefaults(srcCh(), S.layout)[c]; r.value = def; r.oninput(); };
-    box.appendChild(d);
-  });
-}
-const fmtDb = (v) => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(1).replace('.', ',') + ' dB';
 
 // ---------- Estimation du poids ----------
 function updateEstimate() {
   if (!S.media) return;
   const m = S.media; const f = S.eng.engine.formats[S.formatId]; const keep = $('optKeep').checked;
-  const chn = S.eng.engine.layouts[S.layout].channels.length;
   let kbps; let tag = '';
-  if (f.pcm) kbps = f.bitrateKbps;
-  else if (f.lossless) { kbps = S.losslessKbps || chn * 24 * 48 * (f.ratio || 0.55); tag = S.losslessKbps ? 'mesuré sur 20 s' : 'estimation approximative'; }
-  else kbps = f.bitrateKbps;
+  if (f.lossless) { kbps = S.losslessKbps || 6 * 24 * 48 * (f.ratio || 0.55); tag = S.losslessKbps ? 'mesuré sur 20 s' : 'estimation approximative'; } else kbps = f.bitrateKbps;
   const newTrack = kbps * 125 * m.duration;
   const origAudio = m.audio.reduce((a, x) => a + (x.bitRate || 0) / 8 * m.duration, 0);
   const base = m.size - (keep ? 0 : origAudio);
   const total = (base + newTrack) * 1.002;
   $('estTotal').textContent = '≈ ' + fmtSize(total);
-  $('estBase').textContent = fmtSize(base); $('estNew').textContent = fmtSize(newTrack);
-  $('estTag').textContent = tag;
+  $('estBase').textContent = fmtSize(base); $('estNew').textContent = fmtSize(newTrack); $('estTag').textContent = tag;
   $('barBase').style.width = (base / total * 100) + '%'; $('barNew').style.width = (newTrack / total * 100) + '%';
 }
-
 let measureTimer;
 function measureLossless() {
-  const f = S.eng.engine.formats[S.formatId]; if (!S.media || f.pcm || !f.lossless) return;
+  const f = S.eng.engine.formats[S.formatId]; if (!S.media || !f.lossless) return;
   const token = ++S.estToken; clearTimeout(measureTimer);
   measureTimer = setTimeout(async () => {
-    const k = await window.api.estimate(jobParams(true));
+    const k = await window.api.estimate(jobParams());
     if (token === S.estToken && k) { S.losslessKbps = k; updateEstimate(); }
   }, 500);
 }
@@ -157,15 +125,22 @@ async function loadFile(file) {
   try {
     const m = await window.api.probe(file);
     if (!m.audio.length) throw new Error('Aucune piste audio dans ce fichier.');
-    S.media = m; S.audioIndex = 0; S.wave = null; S.zoom = 1;
+    video.pause(); S.audios.forEach((a) => a && a.pause()); if (S.sampleAudio) S.sampleAudio.pause();
+    S.media = m; S.gen++; S.waves = m.audio.map(() => null); S.audios = m.audio.map(() => null); S.outWave = null;
+    S.zoom = 1; S.sel = null; S.sample = null; S.sampleAudio = null; S.ab = 'src';
+    S.convIndex = Math.max(0, m.audio.findIndex((a) => a.channels <= 2));
+    S.mute = m.audio.map((_, i) => i !== S.convIndex);
     document.body.classList.add('has-media'); $('dropHint').classList.add('hidden');
     $('fileChip').classList.remove('hidden');
     $('fileChip').innerHTML = `<b>${m.name}</b> · ${m.video ? `${m.video.width}×${m.video.height} ${m.video.codec.toUpperCase()} ${m.video.fps.toFixed(3).replace(/\.?0+$/, '')} i/s` : 'audio seul'} · ${fmtSize(m.size)}`;
     await setVideoSource(m.fileUrl, file);
-    fillTrackSelect(); onTrackChanged(true);
-    $('btnConvert').disabled = !S.eng.ok;
-    $('result').classList.add('hidden');
+    resetGains(); updateSrcInfo(); rebuildTimeline(); updateEstimate(); suggestOutput(); measureLossless();
+    updateSelUi(); invalidateSample();
+    $('btnConvert').disabled = !S.eng.ok; $('result').classList.add('hidden');
     $('tcTotal').textContent = timecode(m.duration, fps());
+    // démux de toutes les pistes (aperçu + forme d'onde), puis forme d'onde de sortie
+    window.api.demux({ file: m.file, tracks: m.audio.map((a) => ({ index: a.index, channels: a.channels })), duration: m.duration, gen: S.gen });
+    computeOutWave();
   } catch (e) { showResult(`Impossible d’ouvrir le fichier :\n${e.message}`, true); }
   hideLoading();
 }
@@ -183,107 +158,293 @@ async function setVideoSource(url, file) {
   });
 }
 
-function fillTrackSelect() {
-  const w = $('trackSelWrap'); const sel = $('trackSel'); sel.innerHTML = '';
-  S.media.audio.forEach((a, i) => { const o = document.createElement('option'); o.value = i; o.textContent = `#${i + 1} · ${a.codec.toUpperCase()} ${a.channels === 1 ? 'mono' : a.channels === 2 ? 'stéréo' : a.channels + ' ch'}${a.lang ? ' · ' + a.lang : ''}`; sel.appendChild(o); });
-  w.classList.toggle('hidden', S.media.audio.length < 2);
-  sel.onchange = () => { S.audioIndex = +sel.value; onTrackChanged(false); };
+function onDemuxTrack(v) {
+  if (!S.media || v.gen !== S.gen) return;
+  S.waves[v.index] = v.wave;
+  if (v.ok && v.previewUrl) {
+    const a = new Audio(v.previewUrl); a.preload = 'auto'; a.playbackRate = video.playbackRate;
+    S.audios[v.index] = a; a.currentTime = video.currentTime;
+    if (!video.paused) a.play().catch(() => {});
+    applyAudioState();
+  }
+  drawTimeline();
 }
 
-async function onTrackChanged(first) {
-  const a = S.media.audio[S.audioIndex];
-  const badges = [`<span class="badge acc">${a.channels === 1 ? 'Mono' : a.channels === 2 ? 'Stéréo' : a.channels + ' canaux'}</span>`, `<span class="badge">${a.codec.toUpperCase()}</span>`, `<span class="badge">${(a.sampleRate / 1000).toFixed(1).replace('.0', '')} kHz</span>`];
-  if (a.bitRate) badges.push(`<span class="badge">${Math.round(a.bitRate / 1000)} kbps</span>`);
-  if (a.channels > 2) badges.push('<span class="badge warn">Déjà multicanal : downmix stéréo puis ré-upmix</span>');
+function updateSrcInfo() {
+  const a = S.media.audio[S.convIndex];
+  const badges = [`<span class="badge acc">Conversion : piste #${S.convIndex + 1}</span>`, `<span class="badge">${a.channels === 1 ? 'Mono' : a.channels === 2 ? 'Stéréo' : a.channels + ' canaux'}</span>`,
+    `<span class="badge">${a.codec.toUpperCase()}</span>`, `<span class="badge">${(a.sampleRate / 1000).toFixed(1).replace('.0', '')} kHz</span>`];
+  if (a.channels > 2) badges.push('<span class="badge warn">Multicanal : downmix puis upmix</span>');
   $('srcInfo').innerHTML = badges.join('');
-  $('lanesLabel').innerHTML = (a.channels === 1 ? ['M'] : ['L', 'R']).map((x) => `<span>${x}</span>`).join('');
-  resetGains(); renderStrips(); updateEstimate(); suggestOutput(); measureLossless();
-  S.wave = null; drawTimeline();
-  S.wave = await window.api.waveform({ file: S.media.file, audioIndex: S.audioIndex, channels: a.channels, duration: S.media.duration });
-  drawTimeline();
 }
 
 function suggestOutput() {
   if (!S.media) return;
   const f = S.eng.engine.formats[S.formatId];
-  const base = S.media.file.replace(/\.[^.\\/]+$/, '');
-  S.outPath = `${base}.${f.short}-${S.layout.replace('.', '')}.mkv`;
+  S.outPath = `${S.media.file.replace(/\.[^.\\/]+$/, '')}.${f.short}-51.mkv`;
   $('outPath').value = S.outPath;
 }
 
-// ---------- Timeline ----------
-const cv = $('tlCanvas');
-function drawTimeline() {
-  const scroll = $('tlScroll'); const inner = $('tlInner');
-  const dpr = window.devicePixelRatio || 1;
-  const w = Math.max(scroll.clientWidth, Math.floor(scroll.clientWidth * S.zoom)); const h = scroll.clientHeight;
-  inner.style.width = w + 'px';
-  cv.width = w * dpr; cv.height = h * dpr; cv.style.width = w + 'px'; cv.style.height = h + 'px';
-  const g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
-  $('zLabel').textContent = S.zoom.toFixed(S.zoom < 10 ? 1 : 0).replace('.0', '') + '×';
+// ---------- Choix de la piste à convertir / mute ----------
+function selectConvTrack(i) {
+  if (i === S.convIndex) return;
+  S.convIndex = i;
+  S.mute = S.media.audio.map((_, k) => k !== i);   // on n'entend que la piste choisie (réglable ensuite)
+  resetGains(); invalidateSample(); updateSrcInfo(); rebuildTimeline(); applyAudioState();
+  S.losslessKbps = null; updateEstimate(); measureLossless(); computeOutWave();
+}
+function toggleMute(i) { S.mute[i] = !S.mute[i]; rebuildTimeline(); applyAudioState(); }
+
+// ---------- Forme d'onde de sortie ----------
+let owTimer;
+function computeOutWave() {
   if (!S.media) return;
-  const dur = S.media.duration; const rulerH = 22;
-  // règle
-  g.fillStyle = '#10141d'; g.fillRect(0, 0, w, rulerH);
-  const steps = [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
-  const minPx = 90; const step = steps.find((s) => (s / dur) * w >= minPx) || 3600;
-  g.font = '10px "Cascadia Mono",Consolas,monospace'; g.fillStyle = '#7d869e'; g.strokeStyle = '#2a3144'; g.lineWidth = 1;
-  for (let t = 0; t <= dur; t += step) {
-    const x = Math.round((t / dur) * w) + 0.5;
-    g.beginPath(); g.moveTo(x, rulerH - 8); g.lineTo(x, rulerH); g.stroke();
-    g.fillText(timecode(t, fps()).slice(0, step < 1 ? 11 : 8), x + 4, 13);
-    const sub = step / 5; for (let k = 1; k < 5; k++) { const xs = Math.round(((t + sub * k) / dur) * w) + 0.5; g.beginPath(); g.moveTo(xs, rulerH - 4); g.lineTo(xs, rulerH); g.stroke(); }
-  }
-  // pistes
-  const lanes = S.wave ? S.wave.channels : (srcCh() === 1 ? 1 : 2);
-  const laneH = (h - rulerH - 8) / lanes;
-  for (let l = 0; l < lanes; l++) {
-    const y0 = rulerH + 4 + l * laneH; const mid = y0 + laneH / 2;
-    g.fillStyle = l % 2 ? '#0e1119' : '#0f131c'; g.fillRect(0, y0, w, laneH - 2);
-    g.strokeStyle = '#1d2333'; g.beginPath(); g.moveTo(0, mid); g.lineTo(w, mid); g.stroke();
-    if (!S.wave) continue;
-    const grad = g.createLinearGradient(0, y0, 0, y0 + laneH); grad.addColorStop(0, '#8b7bff'); grad.addColorStop(0.5, '#35e0c8'); grad.addColorStop(1, '#8b7bff');
-    g.fillStyle = grad;
-    const B = S.wave.buckets; const mn = S.wave.min[l]; const mx = S.wave.max[l];
-    for (let x = 0; x < w; x++) {
-      const b0 = Math.floor((x / w) * B); const b1 = Math.max(b0 + 1, Math.floor(((x + 1) / w) * B));
-      let lo = 0; let hi = 0; for (let b = b0; b < b1 && b < B; b++) { if (mn[b] < lo) lo = mn[b]; if (mx[b] > hi) hi = mx[b]; }
-      const amp = (laneH - 6) / 2; const top = mid - hi * amp; const bot = mid - lo * amp;
-      g.fillRect(x, top, 1, Math.max(1, bot - top));
-    }
-  }
-  movePlayhead();
+  S.outWave = null; drawTimeline();
+  clearTimeout(owTimer);
+  const gen = ++S.owGen;
+  owTimer = setTimeout(async () => {
+    const w = await window.api.waveformOut({ input: S.media.file, audioIndex: S.convIndex, sourceChannels: srcCh(), layout: S.layout,
+      options: { dialogueAutoLevel: $('optAuto').checked }, duration: S.media.duration });
+    if (gen === S.owGen) { S.outWave = w; drawTimeline(); }
+  }, 350);
 }
 
+// ---------- Timeline : lignes ----------
+function outChannels() { return S.eng.engine.layouts[S.layout].channels; }
+function layoutRows() {
+  const rows = []; let y = RULER;
+  rows.push({ type: 'sec', y, h: SEC, label: 'Source' }); y += SEC;
+  S.media.audio.forEach((a, i) => { rows.push({ type: 'src', i, y, h: ROW_SRC }); y += ROW_SRC; });
+  const f = S.eng.engine.formats[S.formatId];
+  rows.push({ type: 'sec', y, h: SEC, label: `Sortie · ${f.short} ${S.layout}` }); y += SEC;
+  outChannels().forEach((c) => { rows.push({ type: 'out', c, y, h: ROW_OUT }); y += ROW_OUT; });
+  return { rows, total: y };
+}
+let LAY = null;
+
+function rebuildTimeline() {
+  const g = $('gCol');
+  if (!S.media) { g.innerHTML = ''; return; }
+  LAY = layoutRows();
+  g.innerHTML = '<div class="g-ruler">Pistes</div>';
+  LAY.rows.forEach((r) => {
+    const d = document.createElement('div');
+    if (r.type === 'sec') { d.className = 'g-sec'; d.textContent = r.label; g.appendChild(d); return; }
+    d.style.height = r.h + 'px';
+    if (r.type === 'src') {
+      const a = S.media.audio[r.i]; const isConv = r.i === S.convIndex;
+      d.className = 'g-row src' + (isConv ? ' convert' : '');
+      const lang = a.lang ? ` · ${a.lang.toUpperCase()}` : '';
+      const kind = a.channels === 1 ? 'Mono' : a.channels === 2 ? 'Stéréo' : `${a.channels} canaux`;
+      d.innerHTML = `<button class="pick" title="Convertir cette piste"><i></i></button>
+        <button class="mute${S.mute[r.i] ? ' on' : ''}" title="${S.mute[r.i] ? 'Réactiver le son' : 'Muet à la lecture'}">M</button>
+        <div class="lbl"><b>#${r.i + 1}${lang} · ${a.codec.toUpperCase()}</b><span>${kind}${a.bitRate ? ' · ' + Math.round(a.bitRate / 1000) + ' kbps' : ''}${isConv ? ' · À CONVERTIR' : ''}</span></div>`;
+      d.querySelector('.pick').onclick = () => selectConvTrack(r.i);
+      d.querySelector('.mute').onclick = () => toggleMute(r.i);
+      d.querySelector('.lbl').onclick = () => selectConvTrack(r.i);
+    } else {
+      const [short, nm, long, role] = CH[r.c];
+      d.className = 'g-row out' + (r.c === 'FC' ? ' fc' : r.c === 'LFE' ? ' lfe' : '');
+      d.title = `${long} — ${role}\n${procText(r.c)}`;
+      const val = S.gains[r.c];
+      d.innerHTML = `<span class="ch">${short}</span><div class="lbl"><b>${nm}</b></div>
+        <div class="gs"><input type="range" min="-20" max="12" step="0.5" value="${val}"><output>${fmtDb(val)}</output></div>`;
+      const rg = d.querySelector('input'); const o = d.querySelector('output');
+      rg.oninput = () => { S.gains[r.c] = +rg.value; o.textContent = fmtDb(+rg.value); invalidateSample(); drawTimeline(); };
+      rg.ondblclick = () => { rg.value = defaultGains(srcCh())[r.c]; rg.oninput(); };
+    }
+    g.appendChild(d);
+  });
+  drawTimeline();
+}
+
+// ---------- Timeline : dessin ----------
+const cv = $('tlCanvas');
+const viewW = () => Math.max(50, $('tlScroll').clientWidth - GUTTER);
+const trackW = () => Math.max(viewW(), Math.floor(viewW() * S.zoom));
+let drawQueued = false;
+function drawTimeline() { if (drawQueued) return; drawQueued = true; requestAnimationFrame(() => { drawQueued = false; drawNow(); }); }
+
+function peaksLane(g, wave, lane, x0, W, vw, y0, lh, k, style) {
+  if (!wave) return;
+  const mid = y0 + lh / 2; const amp = (lh - 3) / 2; const B = wave.buckets; const mn = wave.min[lane]; const mx = wave.max[lane];
+  g.fillStyle = style;
+  for (let x = 0; x < vw; x++) {
+    const b0 = Math.floor(((x0 + x) / W) * B); const b1 = Math.max(b0 + 1, Math.floor(((x0 + x + 1) / W) * B));
+    let lo = 0; let hi = 0;
+    for (let b = b0; b < b1 && b < B; b++) { if (mn[b] < lo) lo = mn[b]; if (mx[b] > hi) hi = mx[b]; }
+    lo = Math.max(-1, lo * k); hi = Math.min(1, hi * k);
+    const top = mid - hi * amp; const bot = mid - lo * amp;
+    g.fillRect(x, top, 1, Math.max(1, bot - top));
+  }
+}
+
+function drawNow() {
+  const sc = $('tlScroll'); const tCol = $('tCol');
+  if (!S.media || !LAY) { cv.width = 1; cv.height = 1; return; }
+  const dpr = window.devicePixelRatio || 1; const vw = viewW(); const vh = sc.clientHeight; const W = trackW(); const dur = S.media.duration;
+  tCol.style.width = W + 'px'; tCol.style.height = LAY.total + 'px';
+  cv.width = Math.floor(vw * dpr); cv.height = Math.floor(vh * dpr); cv.style.width = vw + 'px'; cv.style.height = vh + 'px';
+  const g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, vw, vh);
+  const x0 = sc.scrollLeft; const sy = sc.scrollTop;
+  $('zLabel').textContent = S.zoom.toFixed(S.zoom < 10 ? 1 : 0).replace('.0', '') + '×';
+
+  // graduation (pas adapté au zoom)
+  const steps = [0.04, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
+  const step = steps.find((s) => (s / dur) * W >= 90) || 3600;
+  const tStart = Math.floor((x0 / W) * dur / step) * step; const tEnd = ((x0 + vw) / W) * dur;
+
+  // fond + pistes (décalées par le défilement vertical)
+  LAY.rows.forEach((r) => {
+    const y = r.y - sy; if (y + r.h < RULER || y > vh) return;
+    if (r.type === 'sec') { g.fillStyle = '#0f131b'; g.fillRect(0, y, vw, r.h); return; }
+    g.fillStyle = r.type === 'out' ? '#0e1219' : '#0d1119'; g.fillRect(0, y, vw, r.h - 1);
+    g.fillStyle = '#1a2030'; g.fillRect(0, y + r.h - 1, vw, 1);
+    if (r.type === 'src') {
+      const wv = S.waves[r.i]; const isConv = r.i === S.convIndex; const muted = S.mute[r.i];
+      const lanes = wv ? wv.channels : (S.media.audio[r.i].channels === 1 ? 1 : 2); const lh = (r.h - 4) / lanes;
+      g.globalAlpha = muted ? 0.35 : 1;
+      for (let l = 0; l < lanes; l++) {
+        const ly = y + 2 + l * lh; g.fillStyle = '#1a2030'; g.fillRect(0, ly + lh / 2, vw, 1);
+        if (wv) {
+          const gr = g.createLinearGradient(0, ly, 0, ly + lh);
+          if (isConv) { gr.addColorStop(0, '#8b7bff'); gr.addColorStop(0.5, '#35e0c8'); gr.addColorStop(1, '#8b7bff'); } else { gr.addColorStop(0, '#5b6a8f'); gr.addColorStop(1, '#6f7fa6'); }
+          peaksLane(g, wv, l, x0, W, vw, ly, lh, 1, gr);
+        }
+      }
+      g.globalAlpha = 1;
+      if (!wv) { g.fillStyle = '#5c647a'; g.font = '11px "Segoe UI",sans-serif'; g.fillText('Démux de la piste…', 12, y + r.h / 2 + 4); }
+    } else {
+      g.fillStyle = '#1a2030'; g.fillRect(0, y + r.h / 2, vw, 1);
+      if (S.outWave) {
+        const idx = outChannels().indexOf(r.c);
+        const k = Math.pow(10, (S.gains[r.c] + (r.c === 'FC' ? +$('optBoost').value : 0)) / 20);
+        const col = r.c === 'FC' ? '#a99cff' : r.c === 'LFE' ? '#ffb454' : '#35e0c8';
+        peaksLane(g, S.outWave, idx, x0, W, vw, y + 1, r.h - 3, k, col);
+      } else if (r.c === 'FL') { g.fillStyle = '#5c647a'; g.font = '11px "Segoe UI",sans-serif'; g.fillText('Calcul de la forme d’onde de sortie…', 12, y + r.h / 2 + 4); }
+    }
+  });
+  // lignes de graduation légères à travers les pistes
+  g.strokeStyle = 'rgba(255,255,255,.035)'; g.lineWidth = 1;
+  for (let t = tStart; t <= tEnd + step; t += step) { const x = Math.round((t / dur) * W - x0) + 0.5; g.beginPath(); g.moveTo(x, RULER); g.lineTo(x, vh); g.stroke(); }
+  // règle (fixe en haut)
+  g.fillStyle = '#10141d'; g.fillRect(0, 0, vw, RULER); g.fillStyle = '#232837'; g.fillRect(0, RULER - 1, vw, 1);
+  g.font = '10px "Cascadia Mono",Consolas,monospace'; g.strokeStyle = '#3a4258';
+  for (let t = tStart; t <= tEnd + step; t += step) {
+    const x = Math.round((t / dur) * W - x0) + 0.5;
+    g.beginPath(); g.moveTo(x, RULER - 8); g.lineTo(x, RULER - 1); g.stroke();
+    g.fillStyle = '#8c94aa'; g.fillText(timecode(t, fps()).slice(0, step < 1 ? 11 : 8), x + 4, 15);
+    const sub = step / 5; for (let k = 1; k < 5; k++) { const xs = Math.round(((t + sub * k) / dur) * W - x0) + 0.5; g.beginPath(); g.moveTo(xs, RULER - 4); g.lineTo(xs, RULER - 1); g.stroke(); }
+  }
+  movePlayhead(); placeSelection();
+}
+
+function xOfTime(t) { return (t / S.media.duration) * trackW(); }
 function movePlayhead() {
   if (!S.media) return;
-  const w = $('tlInner').clientWidth; const t = video.currentTime || 0; const x = (t / S.media.duration) * w;
-  $('playhead').style.left = x + 'px';
-  const sc = $('tlScroll');
-  if (!video.paused && (x < sc.scrollLeft || x > sc.scrollLeft + sc.clientWidth - 40)) sc.scrollLeft = Math.max(0, x - 80);
+  const x = xOfTime(video.currentTime || 0); $('playhead').style.left = x + 'px';
+  const sc = $('tlScroll'); const vx = x - sc.scrollLeft;
+  if (!video.paused && (vx < 0 || vx > viewW() - 30)) sc.scrollLeft = Math.max(0, x - 80);
+}
+const tFromEvent = (ev) => {
+  const r = $('tCol').getBoundingClientRect(); const x = Math.min(Math.max(0, ev.clientX - r.left), r.width);
+  return (x / r.width) * S.media.duration;
+};
+
+// ---------- Sélection (échantillon) ----------
+function setSel(a, b) {
+  const dur = S.media.duration; a = Math.max(0, Math.min(a, b)); b = Math.min(dur, Math.max(a, b));
+  if (b - a > MAX_SEL) b = a + MAX_SEL;
+  S.sel = b - a >= 0.5 ? { a, b } : null; invalidateSample(); updateSelUi(); placeSelection();
+}
+function placeSelection() {
+  const el = $('selRegion');
+  if (!S.sel || !S.media) { el.classList.add('hidden'); return; }
+  el.classList.remove('hidden'); el.classList.toggle('ready', !!S.sample);
+  el.style.left = xOfTime(S.sel.a) + 'px'; el.style.width = Math.max(2, xOfTime(S.sel.b) - xOfTime(S.sel.a)) + 'px';
+}
+function updateSelUi() {
+  const has = !!S.sel; const ok = !!S.media && !S.busy;
+  $('btnClearSel').classList.toggle('hidden', !has);
+  $('selInfo').innerHTML = has ? `<b>${timecode(S.sel.a, fps())}</b> → <b>${timecode(S.sel.b, fps())}</b> · ${(S.sel.b - S.sel.a).toFixed(1).replace('.', ',')} s` : 'Glissez sur les pistes pour sélectionner';
+  $('btnTest').disabled = !ok; $('btnTest2').disabled = !ok;
+  $('btnTest').textContent = has ? 'Tester l’échantillon' : 'Tester 20 s';
+  $('abBox').classList.toggle('hidden', !S.sample); $('btnRevealSample').classList.toggle('hidden', !S.sample);
+  document.querySelectorAll('.ab .seg').forEach((b) => b.classList.toggle('sel', b.dataset.ab === S.ab));
+}
+function invalidateSample() {
+  if (S.sample) { if (S.sampleAudio) S.sampleAudio.pause(); S.sample = null; S.sampleAudio = null; S.ab = 'src'; S.stopAtB = false; applyAudioState(); }
+  updateSelUi(); placeSelection();
 }
 
-function seekFromEvent(ev) {
-  if (!S.media) return;
-  const r = $('tlInner').getBoundingClientRect(); const x = Math.min(Math.max(0, ev.clientX - r.left), r.width);
-  video.currentTime = (x / r.width) * S.media.duration; tick();
+// Aller-retour : encode seulement la zone sélectionnée avec les réglages actuels, puis l'écoute
+async function testSample() {
+  if (!S.media || S.busy) return;
+  if (!S.sel) { const t = video.currentTime || 0; setSel(t, Math.min(S.media.duration, t + 20)); }
+  if (!S.sel) { showResult('Sélection trop courte.', true); return; }
+  video.pause(); S.busy = true; updateSelUi();
+  $('btnConvert').disabled = true; $('jobBox').classList.remove('hidden'); $('result').classList.add('hidden');
+  $('jobBar').style.width = '0%'; $('jobPhase').textContent = 'Échantillon…';
+  const sampleOut = S.outPath.replace(/\.mkv$/i, '') + '.ECHANTILLON.mkv';
+  const sel = { ...S.sel };
+  const r = await window.api.sample({ ...jobParams(), sampleOut, inT: sel.a, len: sel.b - sel.a });
+  S.busy = false; $('btnConvert').disabled = !S.eng.ok; $('jobBox').classList.add('hidden');
+  if (r.ok && S.sel && Math.abs(S.sel.a - sel.a) < 1e-6) {
+    S.sample = { file: r.sampleOut, size: r.size }; S.sampleAudio = new Audio(r.previewUrl); S.sampleAudio.preload = 'auto';
+    S.ab = 'conv'; S.stopAtB = true;
+    showResult(`<b class="ok">Échantillon prêt</b> · ${fmtSize(r.size)}<br>Écoute dans l’application : <b>downmix stéréo</b> de la piste convertie (bouton « Converti » / « Source » pour comparer).<br>Fichier 5.1 réel pour votre système : <b>${r.sampleOut.split(/[\\/]/).pop()}</b>`, false, true);
+    video.currentTime = sel.a; S.sampleAudio.currentTime = 0; tick(); applyAudioState(); video.play();
+  } else if (!r.ok && !r.cancelled) showResult(r.error, true);
+  updateSelUi(); placeSelection();
 }
 
-// ---------- Transport ----------
+// ---------- Transport / lecture synchronisée ----------
 function tick() {
   const t = video.currentTime || 0;
   const tc = timecode(t, fps()); $('tcMain').textContent = tc; $('tcBig').textContent = tc; movePlayhead();
 }
+function applyAudioState() {
+  const t = video.currentTime || 0;
+  const inReg = S.sample && S.sel && t >= S.sel.a && t < S.sel.b;
+  const useSample = S.ab === 'conv' && inReg;
+  S.audios.forEach((a, i) => { if (a) a.muted = !!S.mute[i] || useSample; });
+  const sa = S.sampleAudio;
+  if (sa) {
+    sa.muted = !useSample;
+    if (useSample) {
+      const want = t - S.sel.a;
+      if (Math.abs(sa.currentTime - want) > 0.12) sa.currentTime = want;
+      if (!video.paused && sa.paused) sa.play().catch(() => {});
+    } else if (!sa.paused) sa.pause();
+  }
+}
+function syncAudios(force) {
+  const t = video.currentTime || 0;
+  S.audios.forEach((a) => {
+    if (!a) return;
+    if (force || Math.abs(a.currentTime - t) > 0.15) a.currentTime = t;
+    a.playbackRate = video.playbackRate;
+    if (!video.paused && a.paused) a.play().catch(() => {}); else if (video.paused && !a.paused) a.pause();
+  });
+  applyAudioState();
+}
 let rafId;
-function loop() { tick(); if (!video.paused) rafId = requestAnimationFrame(loop); }
+function loop() {
+  tick(); syncAudios(false);
+  if (S.stopAtB && S.sel && video.currentTime >= S.sel.b) { video.pause(); S.stopAtB = false; }
+  if (!video.paused) rafId = requestAnimationFrame(loop);
+}
 const PLAY = '<path d="M8 5v14l11-7z"/>'; const PAUSE = '<path d="M7 5h4v14H7zM13 5h4v14h-4z"/>';
-video.addEventListener('play', () => { $('icoPlay').innerHTML = PAUSE; loop(); });
-video.addEventListener('pause', () => { $('icoPlay').innerHTML = PLAY; tick(); });
-video.addEventListener('seeked', tick); video.addEventListener('timeupdate', () => { if (video.paused) tick(); });
+video.addEventListener('play', () => { $('icoPlay').innerHTML = PAUSE; syncAudios(true); loop(); });
+video.addEventListener('pause', () => { $('icoPlay').innerHTML = PLAY; S.audios.forEach((a) => a && a.pause()); if (S.sampleAudio) S.sampleAudio.pause(); tick(); });
+video.addEventListener('seeked', () => { tick(); syncAudios(true); });
+video.addEventListener('ratechange', () => syncAudios(true));
+video.addEventListener('timeupdate', () => { if (video.paused) tick(); });
 video.addEventListener('ended', () => { if (S.loop) { video.currentTime = 0; video.play(); } });
 
 function act(a) {
   if (!S.media) return;
+  S.stopAtB = false;
   const f = 1 / fps();
   const seek = (d) => { video.pause(); video.currentTime = Math.min(S.media.duration, Math.max(0, video.currentTime + d)); };
   switch (a) {
@@ -301,36 +462,33 @@ function act(a) {
 }
 
 // ---------- Conversion ----------
-function jobParams(forEstimate) {
+function jobParams() {
   return {
-    input: S.media.file, output: S.outPath, probe: S.media, audioIndex: S.audioIndex, formatId: S.formatId, layout: S.layout,
+    input: S.media.file, output: S.outPath, probe: S.media, audioIndex: S.convIndex, formatId: S.formatId, layout: S.layout,
     gains: S.gains, keepOriginal: $('optKeep').checked,
     options: { dialogueBoostDb: +$('optBoost').value, dialogueAutoLevel: $('optAuto').checked, loudness: $('optLoud').value },
   };
 }
-
 async function convert() {
   if (!S.media || S.busy) return;
   if (S.outPath.toLowerCase() === S.media.file.toLowerCase()) { showResult('Le fichier de sortie ne peut pas écraser la source.', true); return; }
-  S.busy = true; video.pause();
+  S.busy = true; video.pause(); updateSelUi();
   $('btnConvert').disabled = true; $('jobBox').classList.remove('hidden'); $('result').classList.add('hidden');
   $('jobBar').style.width = '0%'; $('jobPhase').textContent = 'Préparation…';
   const r = await window.api.start(jobParams());
-  S.busy = false; $('btnConvert').disabled = false; $('jobBox').classList.add('hidden');
+  S.busy = false; $('btnConvert').disabled = false; $('jobBox').classList.add('hidden'); updateSelUi();
   if (r.ok) {
     const s = r.sync; const good = s.durationDeltaMs <= 50 && s.startDeltaMs <= 50;
     const html = `<b class="ok">Conversion terminée</b><br>Fichier : <b>${r.output.split(/[\\/]/).pop()}</b> · ${fmtSize(r.size)}<br>` +
       `Pistes audio : ${r.tracks} · nouvelle piste ${r.codec.toUpperCase()} ${r.channels} canaux (par défaut)<br>` +
-      `Synchro : écart de durée ${s.durationDeltaMs} ms · décalage de départ ${s.startDeltaMs} ms ` +
-      (good ? '<span class="ok">✔ synchronisé</span>' : '<span class="warn">⚠ à vérifier</span>') +
+      `Synchro : écart de durée ${s.durationDeltaMs} ms · décalage de départ ${s.startDeltaMs} ms ` + (good ? '<span class="ok">✔ synchronisé</span>' : '<span class="warn">⚠ à vérifier</span>') +
       (r.measured ? `<br>Loudness mesuré avant normalisation : ${(+r.measured.input_i).toFixed(1)} LUFS · crête ${(+r.measured.input_tp).toFixed(1)} dBTP` : '') +
-      `<br><button class="btn small" id="btnReveal" style="margin-top:8px">Afficher dans le dossier</button>`;
+      '<br><button class="btn small" id="btnReveal" style="margin-top:8px">Afficher dans le dossier</button>';
     showResult(html, false, true);
     $('btnReveal').onclick = () => window.api.reveal(r.output);
   } else if (!r.cancelled) showResult(r.error, true);
   else showResult('Conversion annulée.', false);
 }
-
 function showResult(html, err, isHtml) {
   const el = $('result'); el.classList.remove('hidden'); el.classList.toggle('err', !!err);
   if (err || !isHtml) el.textContent = html; else el.innerHTML = html;
@@ -338,41 +496,120 @@ function showResult(html, err, isHtml) {
 function showLoading(t) { $('loadingText').textContent = t; $('loading').classList.remove('hidden'); }
 function hideLoading() { $('loading').classList.add('hidden'); }
 
+// ---------- Mises à jour ----------
+async function checkUpdates(silent) {
+  if (!silent) { $('updApp').innerHTML = '<div class="s">Vérification…</div>'; $('updFf').innerHTML = ''; }
+  try { S.upd = await window.api.updateCheck(); } catch (e) { S.upd = null; }
+  renderUpdates();
+}
+function renderUpdates() {
+  const u = S.upd; if (!u) { $('updApp').innerHTML = '<div class="s bad">Vérification impossible (réseau).</div>'; $('updFf').innerHTML = ''; return; }
+  $('updDot').classList.toggle('hidden', !(u.app.available || u.ffmpeg.available));
+  // application
+  let st; let btn = '';
+  if (u.app.error) st = `<div class="s bad">Vérification impossible : ${u.app.error}</div>`;
+  else if (!u.win || !u.packaged) st = `<div class="s">Dernier build publié : ${u.app.latest || '—'}. La mise à jour automatique fonctionne dans l’application Windows.</div>`;
+  else if (u.app.available) { st = `<div class="s ok">Build ${u.app.latest} disponible (vous avez le build ${u.app.current}). L’application redémarrera.</div>`; btn = '<button class="btn small accent" id="doUpdApp">Mettre à jour</button>'; }
+  else st = `<div class="s ok">À jour (build ${u.app.current}).</div>`;
+  $('updApp').innerHTML = `<div class="t"><b>Application</b>${btn}</div>${st}<div class="progress hidden" id="pgApp"><i></i></div>`;
+  // FFmpeg
+  let sf; let bf = '';
+  if (u.ffmpeg.error) sf = `<div class="s bad">Vérification impossible : ${u.ffmpeg.error}</div>`;
+  else if (!u.win) sf = '<div class="s">La mise à jour de FFmpeg est disponible sous Windows.</div>';
+  else if (u.ffmpeg.available) { sf = `<div class="s ok">${u.ffmpeg.unknown ? 'Version installée inconnue : ' : 'Nouvelle version : '}build du ${new Date(u.ffmpeg.latestDate).toLocaleDateString('fr-FR')} (${fmtSize(u.ffmpeg.size)}).</div>`; bf = '<button class="btn small accent" id="doUpdFf">Mettre à jour</button>'; }
+  else sf = `<div class="s ok">À jour (build du ${new Date(u.ffmpeg.currentDate || u.ffmpeg.latestDate).toLocaleDateString('fr-FR')}).</div>`;
+  $('updFf').innerHTML = `<div class="t"><b>FFmpeg</b>${bf}</div><div class="s">${u.ffmpeg.version ? 'Version : ' + u.ffmpeg.version : ''}</div>${sf}<div class="progress hidden" id="pgFf"><i></i></div>`;
+  if ($('doUpdApp')) $('doUpdApp').onclick = updateApp;
+  if ($('doUpdFf')) $('doUpdFf').onclick = updateFfmpeg;
+}
+function onUpdateProgress({ what, value }) {
+  const el = $(what === 'app' ? 'pgApp' : 'pgFf'); if (!el) return;
+  el.classList.remove('hidden'); el.firstElementChild.style.width = (value * 100) + '%';
+}
+async function updateApp() {
+  $('doUpdApp').disabled = true; const r = await window.api.updateApp();
+  if (!r.ok) { $('updApp').insertAdjacentHTML('beforeend', `<div class="s bad">${r.error}</div>`); $('doUpdApp').disabled = false; } else $('updApp').insertAdjacentHTML('beforeend', '<div class="s ok">Mise à jour installée : redémarrage…</div>');
+}
+async function updateFfmpeg() {
+  if (S.busy) { $('updFf').insertAdjacentHTML('beforeend', '<div class="s bad">Une conversion est en cours.</div>'); return; }
+  $('doUpdFf').disabled = true; const r = await window.api.updateFfmpeg();
+  if (!r.ok) { $('updFf').insertAdjacentHTML('beforeend', `<div class="s bad">${r.error}</div>`); $('doUpdFf').disabled = false; return; }
+  await refreshInfo(); await checkUpdates(true);
+}
+
 // ---------- Liaisons ----------
 function bind() {
   $('btnOpen').onclick = async () => { const f = await window.api.openDialog(); if (f) loadFile(f); };
   $('btnBrowse').onclick = async () => { if (!S.media) return; const p = await window.api.saveDialog(S.outPath); if (p) { S.outPath = p; $('outPath').value = p; } };
   $('btnConvert').onclick = convert; $('btnCancel').onclick = () => window.api.cancel();
-  $('btnResetGains').onclick = () => { resetGains(); renderStrips(); };
+  $('btnTest').onclick = testSample; $('btnTest2').onclick = testSample;
+  $('btnClearSel').onclick = () => { S.sel = null; invalidateSample(); updateSelUi(); placeSelection(); };
+  $('btnSetIn').onclick = () => { if (S.media) setSel(video.currentTime, S.sel ? Math.max(S.sel.b, video.currentTime + 1) : video.currentTime + 20); };
+  $('btnSetOut').onclick = () => { if (S.media) setSel(S.sel ? Math.min(S.sel.a, video.currentTime - 1) : Math.max(0, video.currentTime - 20), video.currentTime); };
+  $('btnRevealSample').onclick = () => S.sample && window.api.reveal(S.sample.file);
+  document.querySelectorAll('.ab .seg').forEach((b) => { b.onclick = () => { S.ab = b.dataset.ab; updateSelUi(); applyAudioState(); }; });
   document.querySelectorAll('.tbtn[data-act]').forEach((b) => { b.onclick = () => act(b.dataset.act); });
   $('btnLoop').onclick = () => { S.loop = !S.loop; $('btnLoop').classList.toggle('on', S.loop); video.loop = S.loop; };
   $('speed').onchange = (e) => { video.playbackRate = +e.target.value; };
-  $('optBoost').oninput = (e) => { $('outBoost').textContent = '+' + e.target.value.replace('.', ',') + ' dB'; renderStrips(); };
-  $('optAuto').onchange = renderStrips;
-  $('optKeep').onchange = updateEstimate; $('optLoud').onchange = () => {};
-  $('zIn').onclick = () => zoomBy(1.6); $('zOut').onclick = () => zoomBy(1 / 1.6); $('zFit').onclick = () => { S.zoom = 1; drawTimeline(); };
+  $('optBoost').oninput = (e) => { $('outBoost').textContent = '+' + e.target.value.replace('.', ',') + ' dB'; invalidateSample(); rebuildTimeline(); };
+  $('optAuto').onchange = () => { invalidateSample(); rebuildTimeline(); computeOutWave(); };
+  $('optKeep').onchange = updateEstimate; $('optLoud').onchange = invalidateSample;
+  $('zIn').onclick = () => zoomBy(1.6); $('zOut').onclick = () => zoomBy(1 / 1.6); $('zFit').onclick = () => { S.zoom = 1; $('tlScroll').scrollLeft = 0; drawTimeline(); };
+
+  // mises à jour
+  const pop = $('updPanel');
+  $('btnUpdate').onclick = (e) => { e.stopPropagation(); pop.classList.toggle('hidden'); if (!pop.classList.contains('hidden')) { renderUpdates(); if (!S.upd) checkUpdates(false); } };
+  $('updRefresh').onclick = () => checkUpdates(false);
+  document.addEventListener('click', (e) => { if (!pop.contains(e.target) && !$('btnUpdate').contains(e.target)) pop.classList.add('hidden'); });
+
+  // timeline : défilement, zoom, scrub, sélection
   const sc = $('tlScroll');
-  sc.addEventListener('wheel', (e) => { if (e.ctrlKey) { e.preventDefault(); zoomBy(e.deltaY < 0 ? 1.25 : 0.8, e); } }, { passive: false });
-  let drag = false;
-  sc.addEventListener('mousedown', (e) => { drag = true; seekFromEvent(e); });
-  window.addEventListener('mousemove', (e) => { if (drag) seekFromEvent(e); });
-  window.addEventListener('mouseup', () => { drag = false; });
+  sc.addEventListener('scroll', drawTimeline);
+  sc.addEventListener('wheel', (e) => { if (e.ctrlKey) { e.preventDefault(); zoomBy(e.deltaY < 0 ? 1.25 : 0.8, e.clientX); } }, { passive: false });
+  let mode = null; let startT = 0; let startX = 0; let moved = false; let fixed = 0;
+  sc.addEventListener('mousedown', (e) => {
+    if (!S.media || e.button !== 0 || e.target.closest('.g-col')) return;
+    const r = sc.getBoundingClientRect(); const inRuler = e.clientY - r.top < RULER;
+    startX = e.clientX; moved = false; startT = tFromEvent(e);
+    if (e.target.classList.contains('h')) { mode = 'edge'; fixed = e.target.classList.contains('l') ? S.sel.b : S.sel.a; return; }
+    mode = inRuler ? 'scrub' : 'select';
+    if (inRuler) { video.currentTime = startT; tick(); }
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!mode) return;
+    const t = tFromEvent(e);
+    if (mode === 'scrub') { video.currentTime = t; tick(); return; }
+    if (Math.abs(e.clientX - startX) > 4) moved = true;
+    if (!moved) return;
+    if (mode === 'select') setSel(startT, t); else if (mode === 'edge') setSel(fixed, t);
+  });
+  window.addEventListener('mouseup', () => {
+    if (mode === 'select' && !moved) { video.currentTime = startT; S.stopAtB = false; tick(); }
+    mode = null;
+  });
   new ResizeObserver(() => drawTimeline()).observe(sc);
-  // Glisser-déposer
+
+  // glisser-déposer
   const wrap = document.body;
   ['dragenter', 'dragover'].forEach((ev) => wrap.addEventListener(ev, (e) => { e.preventDefault(); $('videoWrap').classList.add('drag'); }));
   ['dragleave', 'drop'].forEach((ev) => wrap.addEventListener(ev, (e) => { e.preventDefault(); $('videoWrap').classList.remove('drag'); }));
   wrap.addEventListener('drop', (e) => { const f = e.dataTransfer.files[0]; if (f) loadFile(window.api.pathForFile(f)); });
-  // Raccourcis magnétoscope
+
+  // raccourcis magnétoscope
   window.addEventListener('keydown', (e) => {
     if (/INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && e.key !== ' ') return;
+    if (e.key === 'i' || e.key === 'I') { $('btnSetIn').click(); return; }
+    if (e.key === 'o' || e.key === 'O') { $('btnSetOut').click(); return; }
+    if (e.key === 'Escape') { $('btnClearSel').click(); return; }
     const map = { ' ': 'play', ArrowLeft: 'frameBack', ArrowRight: 'frameFwd', j: 'back5', J: 'back5', l: 'fwd5', L: 'fwd5', k: 'stop', K: 'stop', Home: 'start', End: 'end' };
     if (map[e.key]) { e.preventDefault(); if (e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) { video.currentTime += e.key === 'ArrowLeft' ? -1 : 1; tick(); } else act(map[e.key]); }
   });
 }
-function zoomBy(k, ev) {
-  const sc = $('tlScroll'); const before = sc.scrollLeft + (ev ? ev.clientX - sc.getBoundingClientRect().left : sc.clientWidth / 2);
-  const ratio = before / $('tlInner').clientWidth;
-  S.zoom = Math.min(60, Math.max(1, S.zoom * k)); drawTimeline();
-  sc.scrollLeft = ratio * $('tlInner').clientWidth - (ev ? ev.clientX - sc.getBoundingClientRect().left : sc.clientWidth / 2);
+function zoomBy(k, clientX) {
+  if (!S.media) return;
+  const sc = $('tlScroll'); const rect = sc.getBoundingClientRect();
+  const anchor = clientX != null ? clientX - rect.left - GUTTER : viewW() / 2;
+  const t = ((sc.scrollLeft + anchor) / trackW()) * S.media.duration;
+  S.zoom = Math.min(80, Math.max(1, S.zoom * k));
+  drawNow(); sc.scrollLeft = (t / S.media.duration) * trackW() - anchor; drawTimeline();
 }

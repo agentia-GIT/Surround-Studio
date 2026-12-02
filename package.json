@@ -28,7 +28,8 @@
       "probe.js",
       "renderer/**/*",
       "build/icon.png",
-      "package.json"
+      "package.json",
+      "build-info.json"
     ],
     "win": {
       "icon": "build/icon.png",
