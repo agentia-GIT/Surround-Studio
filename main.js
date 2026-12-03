@@ -93,7 +93,7 @@ ipcMain.handle('app:info', async () => {
     });
     ok = /\bac3\b/.test(enc) && /\bdca\b/.test(enc) && /\btruehd\b/.test(enc);
   } catch (e) { ok = false; }
-  return { build: buildNumber(), ffmpeg: FFMPEG(), ok, version, engine: JSON.parse(JSON.stringify({ formats: E.FORMATS, layouts: E.LAYOUTS, loudness: E.LOUDNESS_TARGETS })) };
+  return { build: buildNumber(), ffmpeg: FFMPEG(), ok, version, engine: JSON.parse(JSON.stringify({ formats: E.FORMATS, layouts: E.LAYOUTS, loudness: E.LOUDNESS_TARGETS, downmix: E.DOWNMIX_PRESETS })) };
 });
 
 ipcMain.handle('dialog:open', async () => {

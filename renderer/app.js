@@ -26,6 +26,8 @@ const ICO_PWR = '<svg viewBox="0 0 24 24"><path d="M12 3v9M6.4 6.6a8 8 0 1 0 11.
 const CH_NAMES = { 1: ['M'], 2: ['L', 'R'], 3: ['L', 'R', 'C'], 4: ['L', 'R', 'Ls', 'Rs'], 5: ['L', 'R', 'C', 'Ls', 'Rs'],
   6: ['L', 'R', 'C', 'LFE', 'Ls', 'Rs'], 7: ['L', 'R', 'C', 'LFE', 'Cs', 'Ls', 'Rs'], 8: ['L', 'R', 'C', 'LFE', 'Lrs', 'Rrs', 'Ls', 'Rs'] };
 const WA2FF = { 8: [0, 1, 2, 3, 6, 7, 4, 5] };         // Web Audio 7.1 : L R C LFE SL SR RL RR
+const MIX_DIALOG = { L: [0.707, 0], R: [0, 0.707], C: [1.414, 1.414], LFE: [0.5, 0.5], Ls: [0.5, 0], Rs: [0, 0.5], Lrs: [0.5, 0], Rrs: [0, 0.5], M: [0.8, 0.8], Cs: [0.5, 0.5] };
+const mixTable = () => (($('optDown') && $('optDown').value) === 'dialog' ? MIX_DIALOG : MIX);
 const MIX = { L: [1, 0], R: [0, 1], C: [0.707, 0.707], LFE: [0.5, 0.5], Ls: [0.707, 0], Rs: [0, 0.707], Lrs: [0.5, 0], Rrs: [0, 0.5], M: [0.8, 0.8], Cs: [0.5, 0.5] };
 const chCount = (a) => Math.min(8, Math.max(1, a.channels || 2));
 const chNames = (a) => CH_NAMES[chCount(a)] || Array.from({ length: chCount(a) }, (_, k) => 'Ch' + (k + 1));
@@ -55,6 +57,9 @@ function fillLoudness() {
   const sel = $('optLoud');
   Object.entries(S.eng.engine.loudness).forEach(([k, v]) => { const o = document.createElement('option'); o.value = k; o.textContent = v.label; sel.appendChild(o); });
   sel.value = 'atsc';
+  const dm = $('optDown');
+  Object.entries(S.eng.engine.downmix).forEach(([k, v]) => { const o = document.createElement('option'); o.value = k; o.textContent = v.label; dm.appendChild(o); });
+  dm.value = 'itu';
 }
 
 // ---------- Format de sortie ----------
@@ -180,16 +185,21 @@ function buildTrackGraph(i, el) {
   const src = ac.createMediaElementSource(el); const sp = ac.createChannelSplitter(n); const mg = ac.createChannelMerger(2);
   src.channelCountMode = 'explicit'; src.channelCount = n; src.channelInterpretation = 'discrete';
   src.connect(sp);
-  const gains = [];
+  const gains = []; const mixes = [];
   for (let k = 0; k < n; k++) {
     const ffk = (WA2FF[n] || [])[k] !== undefined ? WA2FF[n][k] : k;       // indice FFmpeg du canal Web Audio k
     const g = ac.createGain(); sp.connect(g, k); gains[ffk] = g;
-    const [l, r] = MIX[names[ffk]] || [0.5, 0.5];
-    if (l) { const gl = ac.createGain(); gl.gain.value = l; g.connect(gl); gl.connect(mg, 0, 0); }
-    if (r) { const gr = ac.createGain(); gr.gain.value = r; g.connect(gr); gr.connect(mg, 0, 1); }
+    const gl = ac.createGain(); g.connect(gl); gl.connect(mg, 0, 0);
+    const gr = ac.createGain(); g.connect(gr); gr.connect(mg, 0, 1);
+    mixes.push({ name: names[ffk], gl, gr });
   }
   mg.connect(ac.destination);
+  gains.mixes = mixes; applyMixTable(gains);
   return gains;
+}
+function applyMixTable(gains) {
+  const T = mixTable();
+  (gains.mixes || []).forEach((m) => { const [l, r] = T[m.name] || [0.5, 0.5]; m.gl.gain.value = l; m.gr.gain.value = r; });
 }
 function onDemuxTrack(v) {
   if (!S.media || v.gen !== S.gen) return;
@@ -258,7 +268,7 @@ function computeOutWave() {
   const gen = ++S.owGen;
   owTimer = setTimeout(async () => {
     const w = await window.api.waveformOut({ input: S.media.file, audioIndex: S.convIndex, sourceChannels: srcCh(), srcChannels: srcCh(), srcMask: srcMask(), layout: S.layout,
-      options: { dialogueAutoLevel: $('optAuto').checked }, duration: S.media.duration });
+      options: { dialogueAutoLevel: $('optAuto').checked, downmix: $('optDown').value }, duration: S.media.duration });
     if (gen === S.owGen) { S.outWave = w; drawTimeline(); }
   }, 350);
 }
@@ -555,7 +565,7 @@ function jobParams() {
     srcMask: srcMask(),
     input: S.media.file, output: S.outPath, probe: S.media, audioIndex: S.convIndex, formatId: S.formatId, layout: S.layout,
     gains: S.gains, keepOriginal: $('optKeep').checked, keepTracks: S.media.audio.map((_, i) => i).filter((i) => !S.disabled[i]),
-    options: { dialogueBoostDb: +$('optBoost').value, dialogueAutoLevel: $('optAuto').checked, loudness: $('optLoud').value,
+    options: { dialogueBoostDb: +$('optBoost').value, dialogueAutoLevel: $('optAuto').checked, loudness: $('optLoud').value, downmix: $('optDown').value,
       silent: outChannels().filter((c) => S.outMute[c] || S.outOff[c]) },
   };
 }
@@ -650,6 +660,7 @@ function bind() {
   $('optBoost').oninput = (e) => { $('outBoost').textContent = '+' + e.target.value.replace('.', ',') + ' dB'; invalidateSample(); rebuildTimeline(); };
   $('optAuto').onchange = () => { invalidateSample(); rebuildTimeline(); computeOutWave(); };
   $('optKeep').onchange = updateEstimate; $('optLoud').onchange = invalidateSample;
+  $('optDown').onchange = () => { S.nodes.forEach((n) => n && applyMixTable(n.gains)); invalidateSample(); computeOutWave(); };
   $('zIn').onclick = () => zoomBy(1.6); $('zOut').onclick = () => zoomBy(1 / 1.6); $('zFit').onclick = () => { S.zoom = 1; $('tlScroll').scrollLeft = 0; drawTimeline(); };
 
   // mises à jour

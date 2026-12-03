@@ -68,7 +68,26 @@ function defaultGains(sourceChannels, layoutId) {
   return out;
 }
 
-const DEFAULT_OPTIONS = { dialogueBoostDb: 4, dialogueAutoLevel: true, loudness: 'atsc' };
+const DEFAULT_OPTIONS = { dialogueBoostDb: 4, dialogueAutoLevel: true, loudness: 'atsc', downmix: 'itu' };
+
+// Préréglages de downmix Lo/Ro appliqués à une source multicanal avant l'upmix (sans effet sur une source mono/stéréo).
+//  itu    : standard ITU-R BS.775 / ATSC A/52 — centre -3 dB, LFE exclu
+//  dialog : dialogues renforcés — centre +3 dB (1,414), avants -3 dB, LFE à 0,5 (inspiré du gist MikeWeiZhou)
+const DOWNMIX_PRESETS = {
+  itu: { label: 'Standard ITU (centre −3 dB, LFE exclu)', front: 0.7, center: 0.5, lfe: 0, surround: 0.5, side71: 0.35 },
+  dialog: { label: 'Dialogues renforcés (centre +3 dB, LFE inclus)', front: 0.707, center: 1.414, lfe: 0.5, surround: 0.5, side71: 0.5 },
+};
+/** Coefficients [indiceCanal, gainG, gainD] selon le nombre de canaux source (ordre FFmpeg). */
+function downmixTerms(presetId, n) {
+  const p = DOWNMIX_PRESETS[presetId] || DOWNMIX_PRESETS.itu;
+  const t = [[0, p.front, 0], [1, 0, p.front]];
+  if (n === 3) t.push([2, p.center, p.center]);
+  else if (n === 4) t.push([2, p.surround, 0], [3, 0, p.surround]);
+  else if (n === 5) t.push([2, p.center, p.center], [3, p.surround, 0], [4, 0, p.surround]);
+  else if (n === 6) t.push([2, p.center, p.center], [3, p.lfe, p.lfe], [4, p.surround, 0], [5, 0, p.surround]);
+  else if (n >= 7) t.push([2, p.center, p.center], [3, p.lfe, p.lfe], [4, p.side71, 0], [5, 0, p.side71], [6, p.side71, 0], [7, 0, p.side71]);
+  return t.filter((x) => x[1] || x[2]);
+}
 
 /** Description lisible du traitement appliqué à chaque canal (affichée dans l'UI). */
 function describeChain(channel, sourceChannels, opts) {
@@ -106,12 +125,9 @@ function buildFilterGraph({ audioIndex = 0, sourceChannels = 2, layout = '5.1', 
   const sum = (list) => { const t = list.filter(Boolean); return t.length ? t.join('+') : '0*c0'; };
   let pre;
   if (nSrc > 2) {
-    let Lx; let Rx;
-    if (nSrc === 3) { Lx = [term(0.7, 0), term(0.5, 2)]; Rx = [term(0.7, 1), term(0.5, 2)]; }
-    else if (nSrc === 4) { Lx = [term(0.7, 0), term(0.5, 2)]; Rx = [term(0.7, 1), term(0.5, 3)]; }
-    else if (nSrc === 5) { Lx = [term(0.7, 0), term(0.5, 2), term(0.5, 3)]; Rx = [term(0.7, 1), term(0.5, 2), term(0.5, 4)]; }
-    else if (nSrc === 6) { Lx = [term(0.7, 0), term(0.5, 2), term(0.5, 4)]; Rx = [term(0.7, 1), term(0.5, 2), term(0.5, 5)]; }
-    else { Lx = [term(0.7, 0), term(0.5, 2), term(0.35, 4), term(0.35, 6)]; Rx = [term(0.7, 1), term(0.5, 2), term(0.35, 5), term(0.35, 7)]; }
+    const T = downmixTerms(o.downmix, nSrc);
+    const Lx = T.filter((x) => x[1]).map((x) => term(x[1], x[0]));
+    const Rx = T.filter((x) => x[2]).map((x) => term(x[2], x[0]));
     pre = `aresample=osr=48000,pan=stereo|c0=${sum(Lx)}|c1=${sum(Rx)},aformat=sample_fmts=fltp:channel_layouts=stereo`;
   } else if (nSrc === 2) {
     pre = `aresample=osr=48000,aformat=sample_fmts=fltp:channel_layouts=stereo`;
@@ -310,5 +326,5 @@ function parseLoudnormJson(stderr) {
   try { return JSON.parse(stderr.slice(i, j + 1)); } catch (e) { return null; }
 }
 
-module.exports = { LAYOUTS, CHANNEL_INFO, FORMATS, LOUDNESS_TARGETS, DEFAULT_OPTIONS, defaultGains, describeChain,
+module.exports = { DOWNMIX_PRESETS, downmixTerms, LAYOUTS, CHANNEL_INFO, FORMATS, LOUDNESS_TARGETS, DEFAULT_OPTIONS, defaultGains, describeChain,
   buildFilterGraph, buildEncodeArgs, buildAnalysisArgs, buildWaveformArgs, buildSampleArgs, buildSampleAnalysisArgs, loudnormFilter, parseLoudnormJson, estimateSize, dbToLin };
