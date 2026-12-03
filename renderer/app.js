@@ -1,11 +1,11 @@
 'use strict';
 /* Surround Studio — interface (processus de rendu) */
 const $ = (id) => document.getElementById(id);
-const RULER = 24; const SEC = 20; const ROW_SRC = 44; const ROW_OUT = 29; const GUTTER = 252; const MAX_SEL = 120;
+const RULER = 24; const SEC = 30; const GAP = 12; const ROW_SRC = 48; const ROW_OUT = 30; const GUTTER = 300; const MAX_SEL = 120;
 const S = {
   eng: null, media: null, convIndex: 0, mute: [], waves: [], audios: [], outWave: null, formatId: 'ac3', layout: '5.1',
   gains: {}, loop: false, zoom: 1, outPath: '', busy: false, losslessKbps: null, estToken: 0, gen: 0, owGen: 0,
-  sel: null, sample: null, sampleAudio: null, ab: 'src', stopAtB: false, upd: null,
+  disabled: [], outMute: {}, outOff: {}, sel: null, sample: null, sampleAudio: null, ab: 'src', stopAtB: false, upd: null,
 };
 const video = $('video');
 
@@ -20,6 +20,9 @@ function timecode(t, f) {
 const fps = () => (S.media && S.media.video ? S.media.video.fps : 25);
 const srcCh = () => (S.media ? S.media.audio[S.convIndex].channels : 2);
 const fmtDb = (v) => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(1).replace('.', ',') + ' dB';
+const ICO_SPK = '<svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9zM16.5 8.5a5 5 0 0 1 0 7"/></svg>';
+const ICO_SPK_OFF = '<svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9zM17 9l5 6M22 9l-5 6"/></svg>';
+const ICO_PWR = '<svg viewBox="0 0 24 24"><path d="M12 3v9M6.4 6.6a8 8 0 1 0 11.2 0"/></svg>';
 const CHECK = '<svg viewBox="0 0 24 24"><path d="M5 12l5 5L20 7"/></svg>';
 
 // ---------- Initialisation ----------
@@ -101,8 +104,9 @@ function updateEstimate() {
   let kbps; let tag = '';
   if (f.lossless) { kbps = S.losslessKbps || 6 * 24 * 48 * (f.ratio || 0.55); tag = S.losslessKbps ? 'mesuré sur 20 s' : 'estimation approximative'; } else kbps = f.bitrateKbps;
   const newTrack = kbps * 125 * m.duration;
-  const origAudio = m.audio.reduce((a, x) => a + (x.bitRate || 0) / 8 * m.duration, 0);
-  const base = m.size - (keep ? 0 : origAudio);
+  const bytes = (x) => (x.bitRate || 0) / 8 * m.duration;
+  const removed = m.audio.reduce((a, x, i) => a + (!keep || S.disabled[i] ? bytes(x) : 0), 0);
+  const base = m.size - removed;
   const total = (base + newTrack) * 1.002;
   $('estTotal').textContent = '≈ ' + fmtSize(total);
   $('estBase').textContent = fmtSize(base); $('estNew').textContent = fmtSize(newTrack); $('estTag').textContent = tag;
@@ -129,14 +133,14 @@ async function loadFile(file) {
     S.media = m; S.gen++; S.waves = m.audio.map(() => null); S.audios = m.audio.map(() => null); S.outWave = null;
     S.zoom = 1; S.sel = null; S.sample = null; S.sampleAudio = null; S.ab = 'src';
     S.convIndex = Math.max(0, m.audio.findIndex((a) => a.channels <= 2));
-    S.mute = m.audio.map((_, i) => i !== S.convIndex);
+    S.mute = m.audio.map((_, i) => i !== S.convIndex); S.disabled = m.audio.map(() => false); S.outMute = {}; S.outOff = {};
     document.body.classList.add('has-media'); $('dropHint').classList.add('hidden');
     $('fileChip').classList.remove('hidden');
     $('fileChip').innerHTML = `<b>${m.name}</b> · ${m.video ? `${m.video.width}×${m.video.height} ${m.video.codec.toUpperCase()} ${m.video.fps.toFixed(3).replace(/\.?0+$/, '')} i/s` : 'audio seul'} · ${fmtSize(m.size)}`;
     await setVideoSource(m.fileUrl, file);
     resetGains(); updateSrcInfo(); rebuildTimeline(); updateEstimate(); suggestOutput(); measureLossless();
     updateSelUi(); invalidateSample();
-    $('btnConvert').disabled = !S.eng.ok; $('result').classList.add('hidden');
+    updateConvertEnabled(); $('result').classList.add('hidden');
     $('tcTotal').textContent = timecode(m.duration, fps());
     // démux de toutes les pistes (aperçu + forme d'onde), puis forme d'onde de sortie
     window.api.demux({ file: m.file, tracks: m.audio.map((a) => ({ index: a.index, channels: a.channels })), duration: m.duration, gen: S.gen });
@@ -187,13 +191,32 @@ function suggestOutput() {
 
 // ---------- Choix de la piste à convertir / mute ----------
 function selectConvTrack(i) {
-  if (i === S.convIndex) return;
+  if (i === S.convIndex || S.disabled[i]) return;
   S.convIndex = i;
   S.mute = S.media.audio.map((_, k) => k !== i);   // on n'entend que la piste choisie (réglable ensuite)
   resetGains(); invalidateSample(); updateSrcInfo(); rebuildTimeline(); applyAudioState();
   S.losslessKbps = null; updateEstimate(); measureLossless(); computeOutWave();
 }
-function toggleMute(i) { S.mute[i] = !S.mute[i]; rebuildTimeline(); applyAudioState(); }
+function toggleMute(i) { if (S.disabled[i]) return; S.mute[i] = !S.mute[i]; rebuildTimeline(); applyAudioState(); }
+function toggleDisable(i) {
+  S.disabled[i] = !S.disabled[i];
+  if (S.disabled[i]) S.mute[i] = true;
+  if (S.disabled[i] && i === S.convIndex) {
+    const next = S.media.audio.findIndex((_, k) => !S.disabled[k]);
+    if (next >= 0) { S.disabled[i] = true; S.convIndex = -1; selectConvTrack(next); S.mute[next] = false; }
+  }
+  rebuildTimeline(); applyAudioState(); updateEstimate(); updateConvertEnabled();
+}
+function toggleOut(c, kind) {
+  const m = kind === 'mute' ? S.outMute : S.outOff; m[c] = !m[c];
+  invalidateSample(); rebuildTimeline();
+}
+const hasConvTrack = () => !!S.media && S.media.audio.some((_, i) => !S.disabled[i]);
+function updateConvertEnabled() {
+  const ok = !!S.media && S.eng.ok && hasConvTrack();
+  $('btnConvert').disabled = !ok || S.busy;
+  updateSelUi();
+}
 
 // ---------- Forme d'onde de sortie ----------
 let owTimer;
@@ -213,10 +236,12 @@ function computeOutWave() {
 function outChannels() { return S.eng.engine.layouts[S.layout].channels; }
 function layoutRows() {
   const rows = []; let y = RULER;
-  rows.push({ type: 'sec', y, h: SEC, label: 'Source' }); y += SEC;
+  const n = S.media.audio.length;
+  rows.push({ type: 'sec', kind: 'src', y, h: SEC, label: 'Source', sub: `son d’origine · ${n} piste${n > 1 ? 's' : ''}` }); y += SEC;
   S.media.audio.forEach((a, i) => { rows.push({ type: 'src', i, y, h: ROW_SRC }); y += ROW_SRC; });
+  rows.push({ type: 'gap', y, h: GAP }); y += GAP;
   const f = S.eng.engine.formats[S.formatId];
-  rows.push({ type: 'sec', y, h: SEC, label: `Sortie · ${f.short} ${S.layout}` }); y += SEC;
+  rows.push({ type: 'sec', kind: 'out', y, h: SEC, label: 'Sortie', sub: `${f.short} ${S.layout} · issue de la piste #${S.convIndex + 1}` }); y += SEC;
   outChannels().forEach((c) => { rows.push({ type: 'out', c, y, h: ROW_OUT }); y += ROW_OUT; });
   return { rows, total: y };
 }
@@ -229,26 +254,35 @@ function rebuildTimeline() {
   g.innerHTML = '<div class="g-ruler">Pistes</div>';
   LAY.rows.forEach((r) => {
     const d = document.createElement('div');
-    if (r.type === 'sec') { d.className = 'g-sec'; d.textContent = r.label; g.appendChild(d); return; }
+    if (r.type === 'sec') { d.className = 'g-sec ' + r.kind; d.innerHTML = `${r.label}<small>${r.sub}</small>`; g.appendChild(d); return; }
+    if (r.type === 'gap') { d.className = 'g-gap'; g.appendChild(d); return; }
     d.style.height = r.h + 'px';
     if (r.type === 'src') {
       const a = S.media.audio[r.i]; const isConv = r.i === S.convIndex;
-      d.className = 'g-row src' + (isConv ? ' convert' : '');
+      const off = S.disabled[r.i]; const mu = S.mute[r.i];
+      d.className = 'g-row src' + (isConv ? ' convert' : '') + (off ? ' disabled' : '');
       const lang = a.lang ? ` · ${a.lang.toUpperCase()}` : '';
       const kind = a.channels === 1 ? 'Mono' : a.channels === 2 ? 'Stéréo' : `${a.channels} canaux`;
-      d.innerHTML = `<button class="pick" title="Convertir cette piste"><i></i></button>
-        <button class="mute${S.mute[r.i] ? ' on' : ''}" title="${S.mute[r.i] ? 'Réactiver le son' : 'Muet à la lecture'}">M</button>
-        <div class="lbl"><b>#${r.i + 1}${lang} · ${a.codec.toUpperCase()}</b><span>${kind}${a.bitRate ? ' · ' + Math.round(a.bitRate / 1000) + ' kbps' : ''}${isConv ? ' · À CONVERTIR' : ''}</span></div>`;
+      d.innerHTML = `<button class="pick" title="${off ? 'Piste désactivée' : 'Convertir cette piste'}"><i></i></button>
+        <button class="ibtn mute${mu ? ' on' : ''}" title="${mu ? 'Réactiver le son' : 'Muet à la lecture'}">${mu ? ICO_SPK_OFF : ICO_SPK}</button>
+        <button class="ibtn off${off ? ' on' : ''}" title="${off ? 'Réactiver la piste' : 'Désactiver la piste (ignorée : ni écoute, ni conversion, ni conservation)'}">${ICO_PWR}</button>
+        <div class="lbl"><b>#${r.i + 1}${lang} · ${a.codec.toUpperCase()}</b><span>${kind}${a.bitRate ? ' · ' + Math.round(a.bitRate / 1000) + ' kbps' : ''}${isConv ? ' · À CONVERTIR' : off ? ' · DÉSACTIVÉE' : ''}</span></div>`;
       d.querySelector('.pick').onclick = () => selectConvTrack(r.i);
       d.querySelector('.mute').onclick = () => toggleMute(r.i);
+      d.querySelector('.off').onclick = () => toggleDisable(r.i);
       d.querySelector('.lbl').onclick = () => selectConvTrack(r.i);
     } else {
       const [short, nm, long, role] = CH[r.c];
-      d.className = 'g-row out' + (r.c === 'FC' ? ' fc' : r.c === 'LFE' ? ' lfe' : '');
+      const off = !!S.outOff[r.c]; const mu = !!S.outMute[r.c];
+      d.className = 'g-row out' + (r.c === 'FC' ? ' fc' : r.c === 'LFE' ? ' lfe' : '') + (off ? ' disabled' : '');
       d.title = `${long} — ${role}\n${procText(r.c)}`;
       const val = S.gains[r.c];
       d.innerHTML = `<span class="ch">${short}</span><div class="lbl"><b>${nm}</b></div>
-        <div class="gs"><input type="range" min="-20" max="12" step="0.5" value="${val}"><output>${fmtDb(val)}</output></div>`;
+        <button class="ibtn mute${mu ? ' on' : ''}" title="${mu ? 'Rétablir le canal' : 'Canal muet (silence dans la conversion)'}">${mu ? ICO_SPK_OFF : ICO_SPK}</button>
+        <button class="ibtn off${off ? ' on' : ''}" title="${off ? 'Réactiver le canal' : 'Désactiver le canal (non traité, sortie silencieuse)'}">${ICO_PWR}</button>
+        <div class="gs"><input type="range" min="-20" max="12" step="0.5" value="${val}" ${off ? 'disabled' : ''}><output>${fmtDb(val)}</output></div>`;
+      d.querySelector('.mute').onclick = () => toggleOut(r.c, 'mute');
+      d.querySelector('.off').onclick = () => toggleOut(r.c, 'off');
       const rg = d.querySelector('input'); const o = d.querySelector('output');
       rg.oninput = () => { S.gains[r.c] = +rg.value; o.textContent = fmtDb(+rg.value); invalidateSample(); drawTimeline(); };
       rg.ondblclick = () => { rg.value = defaultGains(srcCh())[r.c]; rg.oninput(); };
@@ -297,15 +331,21 @@ function drawNow() {
   // fond + pistes (décalées par le défilement vertical)
   LAY.rows.forEach((r) => {
     const y = r.y - sy; if (y + r.h < RULER || y > vh) return;
-    if (r.type === 'sec') { g.fillStyle = '#0f131b'; g.fillRect(0, y, vw, r.h); return; }
+    if (r.type === 'gap') { g.fillStyle = '#080a0f'; g.fillRect(0, y, vw, r.h); return; }
+    if (r.type === 'sec') {
+      const gr = g.createLinearGradient(0, 0, vw, 0); const col = r.kind === 'src' ? '109,134,201' : '53,224,200';
+      gr.addColorStop(0, `rgba(${col},.20)`); gr.addColorStop(1, `rgba(${col},.03)`); g.fillStyle = '#0f131b'; g.fillRect(0, y, vw, r.h); g.fillStyle = gr; g.fillRect(0, y, vw, r.h);
+      return;
+    }
     g.fillStyle = r.type === 'out' ? '#0e1219' : '#0d1119'; g.fillRect(0, y, vw, r.h - 1);
     g.fillStyle = '#1a2030'; g.fillRect(0, y + r.h - 1, vw, 1);
     if (r.type === 'src') {
-      const wv = S.waves[r.i]; const isConv = r.i === S.convIndex; const muted = S.mute[r.i];
+      const wv = S.waves[r.i]; const isConv = r.i === S.convIndex; const muted = S.mute[r.i]; const dis = S.disabled[r.i];
       const lanes = wv ? wv.channels : (S.media.audio[r.i].channels === 1 ? 1 : 2); const lh = (r.h - 4) / lanes;
-      g.globalAlpha = muted ? 0.35 : 1;
+      g.globalAlpha = dis ? 0.12 : muted ? 0.35 : 1;
       for (let l = 0; l < lanes; l++) {
         const ly = y + 2 + l * lh; g.fillStyle = '#1a2030'; g.fillRect(0, ly + lh / 2, vw, 1);
+        if (lanes === 2 || (wv && S.media.audio[r.i].channels > 2)) { g.globalAlpha = 0.9; g.fillStyle = '#5c647a'; g.font = '9px "Segoe UI",sans-serif'; g.fillText(S.media.audio[r.i].channels > 2 ? 'Σ ' + (l ? 'R' : 'L') : (l ? 'R' : 'L'), 5, ly + 9); g.globalAlpha = dis ? 0.12 : muted ? 0.35 : 1; }
         if (wv) {
           const gr = g.createLinearGradient(0, ly, 0, ly + lh);
           if (isConv) { gr.addColorStop(0, '#8b7bff'); gr.addColorStop(0.5, '#35e0c8'); gr.addColorStop(1, '#8b7bff'); } else { gr.addColorStop(0, '#5b6a8f'); gr.addColorStop(1, '#6f7fa6'); }
@@ -318,7 +358,7 @@ function drawNow() {
       g.fillStyle = '#1a2030'; g.fillRect(0, y + r.h / 2, vw, 1);
       if (S.outWave) {
         const idx = outChannels().indexOf(r.c);
-        const k = Math.pow(10, (S.gains[r.c] + (r.c === 'FC' ? +$('optBoost').value : 0)) / 20);
+        const k = (S.outMute[r.c] || S.outOff[r.c]) ? 0 : Math.pow(10, (S.gains[r.c] + (r.c === 'FC' ? +$('optBoost').value : 0)) / 20);
         const col = r.c === 'FC' ? '#a99cff' : r.c === 'LFE' ? '#ffb454' : '#35e0c8';
         peaksLane(g, S.outWave, idx, x0, W, vw, y + 1, r.h - 3, k, col);
       } else if (r.c === 'FL') { g.fillStyle = '#5c647a'; g.font = '11px "Segoe UI",sans-serif'; g.fillText('Calcul de la forme d’onde de sortie…', 12, y + r.h / 2 + 4); }
@@ -367,7 +407,7 @@ function updateSelUi() {
   const has = !!S.sel; const ok = !!S.media && !S.busy;
   $('btnClearSel').classList.toggle('hidden', !has);
   $('selInfo').innerHTML = has ? `<b>${timecode(S.sel.a, fps())}</b> → <b>${timecode(S.sel.b, fps())}</b> · ${(S.sel.b - S.sel.a).toFixed(1).replace('.', ',')} s` : 'Glissez sur les pistes pour sélectionner';
-  $('btnTest').disabled = !ok; $('btnTest2').disabled = !ok;
+  const can = ok && hasConvTrack(); $('btnTest').disabled = !can; $('btnTest2').disabled = !can;
   $('btnTest').textContent = has ? 'Tester l’échantillon' : 'Tester 20 s';
   $('abBox').classList.toggle('hidden', !S.sample); $('btnRevealSample').classList.toggle('hidden', !S.sample);
   document.querySelectorAll('.ab .seg').forEach((b) => b.classList.toggle('sel', b.dataset.ab === S.ab));
@@ -388,7 +428,7 @@ async function testSample() {
   const sampleOut = S.outPath.replace(/\.mkv$/i, '') + '.ECHANTILLON.mkv';
   const sel = { ...S.sel };
   const r = await window.api.sample({ ...jobParams(), sampleOut, inT: sel.a, len: sel.b - sel.a });
-  S.busy = false; $('btnConvert').disabled = !S.eng.ok; $('jobBox').classList.add('hidden');
+  S.busy = false; updateConvertEnabled(); $('jobBox').classList.add('hidden');
   if (r.ok && S.sel && Math.abs(S.sel.a - sel.a) < 1e-6) {
     S.sample = { file: r.sampleOut, size: r.size }; S.sampleAudio = new Audio(r.previewUrl); S.sampleAudio.preload = 'auto';
     S.ab = 'conv'; S.stopAtB = true;
@@ -407,7 +447,7 @@ function applyAudioState() {
   const t = video.currentTime || 0;
   const inReg = S.sample && S.sel && t >= S.sel.a && t < S.sel.b;
   const useSample = S.ab === 'conv' && inReg;
-  S.audios.forEach((a, i) => { if (a) a.muted = !!S.mute[i] || useSample; });
+  S.audios.forEach((a, i) => { if (a) a.muted = !!S.mute[i] || !!S.disabled[i] || useSample; });
   const sa = S.sampleAudio;
   if (sa) {
     sa.muted = !useSample;
@@ -465,8 +505,9 @@ function act(a) {
 function jobParams() {
   return {
     input: S.media.file, output: S.outPath, probe: S.media, audioIndex: S.convIndex, formatId: S.formatId, layout: S.layout,
-    gains: S.gains, keepOriginal: $('optKeep').checked,
-    options: { dialogueBoostDb: +$('optBoost').value, dialogueAutoLevel: $('optAuto').checked, loudness: $('optLoud').value },
+    gains: S.gains, keepOriginal: $('optKeep').checked, keepTracks: S.media.audio.map((_, i) => i).filter((i) => !S.disabled[i]),
+    options: { dialogueBoostDb: +$('optBoost').value, dialogueAutoLevel: $('optAuto').checked, loudness: $('optLoud').value,
+      silent: outChannels().filter((c) => S.outMute[c] || S.outOff[c]) },
   };
 }
 async function convert() {
@@ -476,7 +517,7 @@ async function convert() {
   $('btnConvert').disabled = true; $('jobBox').classList.remove('hidden'); $('result').classList.add('hidden');
   $('jobBar').style.width = '0%'; $('jobPhase').textContent = 'Préparation…';
   const r = await window.api.start(jobParams());
-  S.busy = false; $('btnConvert').disabled = false; $('jobBox').classList.add('hidden'); updateSelUi();
+  S.busy = false; updateConvertEnabled(); $('jobBox').classList.add('hidden');
   if (r.ok) {
     const s = r.sync; const good = s.durationDeltaMs <= 50 && s.startDeltaMs <= 50;
     const html = `<b class="ok">Conversion terminée</b><br>Fichier : <b>${r.output.split(/[\\/]/).pop()}</b> · ${fmtSize(r.size)}<br>` +
@@ -505,6 +546,12 @@ async function checkUpdates(silent) {
 function renderUpdates() {
   const u = S.upd; if (!u) { $('updApp').innerHTML = '<div class="s bad">Vérification impossible (réseau).</div>'; $('updFf').innerHTML = ''; return; }
   $('updDot').classList.toggle('hidden', !(u.app.available || u.ffmpeg.available));
+  if (u.app.available && !S.toastShown) {
+    S.toastShown = true; $('toastText').textContent = `Nouvelle version disponible (build ${u.app.latest})`;
+    $('updToast').classList.remove('hidden');
+    $('toastGo').onclick = async () => { $('toastGo').disabled = true; $('toastText').textContent = 'Téléchargement de la mise à jour…'; const r = await window.api.updateApp(); $('toastText').textContent = r.ok ? 'Installé : redémarrage…' : r.error; if (!r.ok) $('toastGo').disabled = false; };
+    $('toastLater').onclick = () => $('updToast').classList.add('hidden');
+  }
   // application
   let st; let btn = '';
   if (u.app.error) st = `<div class="s bad">Vérification impossible : ${u.app.error}</div>`;

@@ -143,8 +143,10 @@ function buildFilterGraph({ audioIndex = 0, sourceChannels = 2, layout = '5.1', 
     BR: mono ? ['highpass=f=120', 'lowpass=f=8000', 'aecho=0.8:0.7:67|97:0.3|0.2', g('BR')]
       : ['highpass=f=120', 'adelay=delays=25:all=1', g('BR')],
   };
+  const silent = new Set((options && options.silent) || []);
   L.channels.forEach((c) => {
-    parts.push(`[s_${c}]${chains[c].filter(Boolean).join(',')}[p_${c}]`);
+    const chain = silent.has(c) ? ['volume=0'] : chains[c].filter(Boolean);
+    parts.push(`[s_${c}]${chain.join(',')}[p_${c}]`);
   });
 
   // 4) Réassemblage + limiteur final (marge de true-peak) + normalisation éventuelle
@@ -213,7 +215,8 @@ function buildEncodeArgs(p) {
   });
   const args = ['-hide_banner', '-y', '-nostdin', '-i', p.input, '-filter_complex', graph];
   args.push('-map', '0:v?', '-map', '[out]');
-  if (p.keepOriginal) args.push('-map', '0:a?');
+  const keep = p.keepOriginal ? (p.keepTracks || probe.audio.map((_, i) => i)) : [];
+  keep.forEach((i) => args.push('-map', `0:a:${i}`));
   args.push('-map', '0:s?', '-map', '0:t?', '-map_chapters', '0');
   args.push('-c', 'copy');
   if (probe.subs.some((s) => s.codec === 'mov_text')) args.push('-c:s', 'srt');
@@ -227,7 +230,7 @@ function buildEncodeArgs(p) {
   const lang = src.lang || 'und';
   args.push('-metadata:s:a:0', `title=${F.trackTitle(p.layout)}`, '-metadata:s:a:0', `language=${lang}`);
   args.push('-disposition:a:0', 'default');
-  if (p.keepOriginal) probe.audio.forEach((_, i) => args.push(`-disposition:a:${i + 1}`, '0'));
+  keep.forEach((_, i) => args.push(`-disposition:a:${i + 1}`, '0'));
   args.push('-progress', 'pipe:1', '-stats_period', '0.5', p.output);
   return args;
 }
