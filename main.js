@@ -29,7 +29,7 @@ let currentJob = null;
 
 function createWindow() {
   win = new BrowserWindow({
-    width: 1480, height: 940, minWidth: 1180, minHeight: 760, backgroundColor: '#0b0d12', show: false,
+    width: 1480, height: 940, minWidth: 1180, minHeight: 760, backgroundColor: '#0b0d12', show: true,
     title: 'Surround Studio', autoHideMenuBar: true,
     titleBarStyle: 'hidden',
     titleBarOverlay: { color: '#0b0d12', symbolColor: '#aab1c5', height: 44 },
@@ -37,11 +37,21 @@ function createWindow() {
   });
   win.removeMenu();
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
-  win.once('ready-to-show', () => win.show());
+  win.webContents.on('did-fail-load', (_e, code, desc) => dialog.showErrorBox('Surround Studio', `Chargement de l’interface impossible (${code} ${desc}).`));
+  win.webContents.on('render-process-gone', (_e, d) => dialog.showErrorBox('Surround Studio', `Le processus d’interface s’est arrêté (${d.reason}).`));
 }
 
-app.whenReady().then(createWindow);
-app.on('window-all-closed', () => { if (currentJob) currentJob.kill(); app.quit(); });
+// Une seule instance : un second lancement ramène la fenêtre existante au premier plan
+if (!app.requestSingleInstanceLock()) { app.exit(0); } else {
+  app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
+  app.whenReady().then(createWindow);
+}
+process.on('uncaughtException', (e) => { try { dialog.showErrorBox('Surround Studio', String(e && e.stack || e)); } catch (x) { /* ignore */ } });
+// Fermeture : on arrête tous les processus FFmpeg puis on quitte réellement (aucun processus résiduel)
+app.on('window-all-closed', () => {
+  [currentJob, demuxProc, outWaveProc].forEach((p) => { try { if (p) p.kill(); } catch (e) { /* ignore */ } });
+  app.exit(0);
+});
 
 const send = (ch, payload) => { if (win && !win.isDestroyed()) win.webContents.send(ch, payload); };
 
@@ -147,10 +157,10 @@ ipcMain.handle('media:demux', async (_e, { file, tracks, duration, gen }) => {
   demuxGen = gen; if (demuxProc) { try { demuxProc.kill(); } catch (e) { /* ignore */ } }
   for (const t of tracks) {
     if (demuxGen !== gen) return false;
-    const ch = t.channels === 1 ? 1 : 2; const preview = tmpName(`src${t.index}.m4a`);
+    const ch = [1, 2, 3, 4, 5, 6, 8].includes(t.channels) ? t.channels : (t.channels === 7 ? 8 : t.channels > 8 ? 8 : 2); const preview = tmpName(`src${t.index}.m4a`);
     const peaks = makePeaks(ch, duration * 4000, bucketsFor(duration));
     const args = ['-v', 'error', '-nostdin', '-i', file,
-      '-map', `0:a:${t.index}`, '-vn', '-ac', '2', '-c:a', 'aac', '-b:a', '96k', '-ar', '48000', '-f', 'ipod', preview,
+      '-map', `0:a:${t.index}`, '-vn', '-ac', String(ch), '-c:a', 'aac', '-b:a', `${Math.max(64, 48 * ch)}k`, '-ar', '48000', '-f', 'ipod', preview,
       '-map', `0:a:${t.index}`, '-ac', String(ch), '-ar', '4000', '-f', 's16le', '-'];
     const ok = await new Promise((resolve) => {
       const p = spawn(FFMPEG(), args, { windowsHide: true }); demuxProc = p;
@@ -159,7 +169,7 @@ ipcMain.handle('media:demux', async (_e, { file, tracks, duration, gen }) => {
       p.on('error', () => resolve(false)); p.on('close', (code) => resolve(code === 0));
     });
     if (demuxGen !== gen) return false;
-    send('demux:track', { gen, index: t.index, ok, wave: ok ? peaks.result() : null, previewUrl: ok ? pathToFileURL(preview).href : null });
+    send('demux:track', { gen, index: t.index, ok, channels: ch, wave: ok ? peaks.result() : null, previewUrl: ok ? pathToFileURL(preview).href : null });
   }
   return true;
 });
@@ -313,6 +323,7 @@ function ffStamp() { try { return JSON.parse(fs.readFileSync(ffStampFile(), 'utf
 
 ipcMain.handle('update:check', async () => {
   const out = { win: process.platform === 'win32', packaged: app.isPackaged, app: { current: buildNumber() }, ffmpeg: {} };
+  try { out.lastLog = fs.readFileSync(path.join(app.getPath('userData'), 'update.log'), 'utf8').trim().split('\n').slice(-3).join('\n'); } catch (e) { out.lastLog = ''; }
   try {
     const l = await latestApp();
     out.app.latest = l.build; out.app.tag = l.tag; out.app.available = !!l.asset && l.build > out.app.current && out.packaged && out.win;
@@ -342,14 +353,18 @@ ipcMain.handle('update:app', async () => {
     }
     if (fs.statSync(dest).size !== l.asset.size) throw new Error('Téléchargement incomplet.');
     const code = `process.noAsar=true;const fs=require('fs'),cp=require('child_process');
-const [pid,src,dst,exe]=process.argv.slice(1);
+const [pid,src,dst,exe,logf]=process.argv.slice(1);
+const log=(m)=>{try{fs.appendFileSync(logf,new Date().toISOString()+' '+m+'\\n')}catch(e){}};
 const alive=(p)=>{try{process.kill(+p,0);return true}catch(e){return false}};
 const wait=(ms)=>new Promise((r)=>setTimeout(r,ms));
-(async()=>{for(let i=0;i<300&&alive(pid);i++)await wait(200);
-for(let i=0;i<60;i++){try{fs.copyFileSync(src,dst);try{fs.unlinkSync(src)}catch(e){}break}catch(e){await wait(300)}}
-cp.spawn(exe,[],{detached:true,stdio:'ignore'}).unref();})();`;
+(async()=>{log('attente fin de l application');for(let i=0;i<300&&alive(pid);i++)await wait(200);
+let ok=false;
+for(let i=0;i<60&&!ok;i++){try{fs.copyFileSync(src,dst);ok=fs.statSync(dst).size===fs.statSync(src).size;if(ok){try{fs.unlinkSync(src)}catch(e){}}}catch(e){log('copie : '+e.code);await wait(300)}}
+log(ok?'app.asar remplace':'ECHEC du remplacement');
+const env={...process.env};delete env.ELECTRON_RUN_AS_NODE;
+cp.spawn(exe,[],{detached:true,stdio:'ignore',env}).unref();log('relance');})();`;
     const target = path.join(process.resourcesPath, 'app.asar');
-    spawn(process.execPath, ['-e', code, String(process.pid), dest, target, process.execPath], { detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }).unref();
+    spawn(process.execPath, ['-e', code, String(process.pid), dest, target, process.execPath, path.join(app.getPath('userData'), 'update.log')], { detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }).unref();
     setTimeout(() => app.quit(), 600);
     return { ok: true, build: l.build };
   } catch (e) { return { ok: false, error: e.message }; }

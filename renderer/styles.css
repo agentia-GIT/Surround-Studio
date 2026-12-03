@@ -34,11 +34,14 @@ h3{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--dim)
 .btn.big{width:100%;justify-content:center;padding:12px;font-size:14px;border-radius:12px}
 .btn.danger{border-color:#5a2230;color:var(--bad);background:transparent}
 
-#app{height:calc(100% - 44px);display:grid;gap:10px;padding:10px;grid-template-columns:minmax(0,1fr) 392px;grid-template-rows:minmax(200px,1fr) 440px}
+#app{height:calc(100% - 44px);display:grid;gap:10px;padding:10px;grid-template-columns:minmax(0,1fr) 392px;grid-template-rows:minmax(170px,1fr) var(--tlh,500px)}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);min-width:0;min-height:0}
 .stage{grid-column:1;grid-row:1;display:flex;flex-direction:column;overflow:hidden}
 .export{grid-column:2;grid-row:1 / span 2;padding:16px;display:flex;flex-direction:column;gap:12px;overflow:auto}
-.timeline{grid-column:1;grid-row:2;display:flex;flex-direction:column}
+.timeline{grid-column:1;grid-row:2;display:flex;flex-direction:column;position:relative}
+.grip{position:absolute;left:30%;right:30%;top:-9px;height:12px;cursor:row-resize;z-index:20;display:grid;place-items:center}
+.grip::after{content:"";width:56px;height:4px;border-radius:4px;background:#2d3446;transition:.15s}
+.grip:hover::after{background:var(--acc)}
 .tracks{grid-column:1 / span 2;grid-row:3;padding:12px 14px;display:flex;flex-direction:column;gap:8px;min-height:0}
 
 /* Aperçu */
@@ -197,3 +200,15 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;heigh
 .btn.sm2{padding:8px;font-size:12.5px}
 
 .toast{position:fixed;right:16px;bottom:16px;z-index:60;display:flex;align-items:center;gap:10px;background:#141824;border:1px solid var(--acc);border-radius:12px;padding:10px 12px;box-shadow:0 18px 50px rgba(0,0,0,.55)}
+
+/* Source : entêtes de piste et canaux */
+.g-row.head{gap:6px;padding-left:6px}
+.g-row.sub{gap:7px;padding-left:34px;background:linear-gradient(90deg,rgba(109,134,201,.04),transparent)}
+.g-row.sub .lbl b{font-weight:500;font-size:11.5px;color:#c4cbe0}
+.g-row.convert-sub{background:linear-gradient(90deg,rgba(139,123,255,.10),transparent)}
+.ch.sm{min-width:34px;height:18px;font-size:10.5px;border-radius:6px}
+.chev{width:16px;height:22px;border:0;background:transparent;color:var(--dim);cursor:pointer;padding:0;flex:none;display:grid;place-items:center}
+.chev svg{width:13px;height:13px;transition:.15s}
+.chev.open svg{transform:rotate(90deg)}
+.g-row.sub .ibtn{width:24px;height:20px}
+.g-row.sub .ibtn svg{width:12px;height:12px}

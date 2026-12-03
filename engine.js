@@ -89,7 +89,7 @@ function describeChain(channel, sourceChannels, opts) {
  * @returns {string} graphe se terminant par l'étiquette [out]
  */
 function buildFilterGraph({ audioIndex = 0, sourceChannels = 2, layout = '5.1', gains, options = {}, formatId = 'ac3',
-  finalLoudnorm = null, waveform = false, previewDownmix = false }) {
+  finalLoudnorm = null, waveform = false, previewDownmix = false, srcChannels = 0, srcMask = null }) {
   const L = LAYOUTS[layout];
   const F = FORMATS[formatId];
   const o = Object.assign({}, DEFAULT_OPTIONS, options);
@@ -98,10 +98,27 @@ function buildFilterGraph({ audioIndex = 0, sourceChannels = 2, layout = '5.1', 
   const is71 = layout === '7.1';
   const parts = [];
 
-  // 1) Entrée normalisée : 48 kHz, flottant planaire, mono ou stéréo (downmix standard si > 2 canaux)
-  const pre = sourceChannels > 2
-    ? `aresample=osr=48000:ocl=stereo,aformat=sample_fmts=fltp:channel_layouts=stereo`
-    : `aresample=osr=48000,aformat=sample_fmts=fltp:channel_layouts=${mono ? 'mono' : 'stereo'}`;
+  // 1) Entrée normalisée : 48 kHz, flottant planaire, mono ou stéréo.
+  //    Source multicanal : downmix Lo/Ro explicite (LFE exclu). srcMask[i] = 0 -> canal source désactivé (silence).
+  const nSrc = srcChannels || sourceChannels;
+  const kk = (i) => (srcMask && srcMask[i] === 0 ? 0 : 1);
+  const term = (c, i) => (kk(i) && i < nSrc ? `${c}*c${i}` : null);
+  const sum = (list) => { const t = list.filter(Boolean); return t.length ? t.join('+') : '0*c0'; };
+  let pre;
+  if (nSrc > 2) {
+    let Lx; let Rx;
+    if (nSrc === 3) { Lx = [term(0.7, 0), term(0.5, 2)]; Rx = [term(0.7, 1), term(0.5, 2)]; }
+    else if (nSrc === 4) { Lx = [term(0.7, 0), term(0.5, 2)]; Rx = [term(0.7, 1), term(0.5, 3)]; }
+    else if (nSrc === 5) { Lx = [term(0.7, 0), term(0.5, 2), term(0.5, 3)]; Rx = [term(0.7, 1), term(0.5, 2), term(0.5, 4)]; }
+    else if (nSrc === 6) { Lx = [term(0.7, 0), term(0.5, 2), term(0.5, 4)]; Rx = [term(0.7, 1), term(0.5, 2), term(0.5, 5)]; }
+    else { Lx = [term(0.7, 0), term(0.5, 2), term(0.35, 4), term(0.35, 6)]; Rx = [term(0.7, 1), term(0.5, 2), term(0.35, 5), term(0.35, 7)]; }
+    pre = `aresample=osr=48000,pan=stereo|c0=${sum(Lx)}|c1=${sum(Rx)},aformat=sample_fmts=fltp:channel_layouts=stereo`;
+  } else if (nSrc === 2) {
+    pre = `aresample=osr=48000,aformat=sample_fmts=fltp:channel_layouts=stereo`;
+    if (kk(0) === 0 || kk(1) === 0) pre += `,pan=stereo|c0=${sum([term(1, 0)])}|c1=${sum([term(1, 1)].map((t) => (t ? t.replace('c1', 'c1') : t)))}`;
+  } else {
+    pre = `aresample=osr=48000,aformat=sample_fmts=fltp:channel_layouts=mono`;
+  }
 
   // 2) Matrice de routage (pan) : une sortie par canal de la disposition
   let m;
@@ -210,7 +227,7 @@ function buildEncodeArgs(p) {
   const src = probe.audio[p.audioIndex];
   const target = (p.options && p.options.loudness) || DEFAULT_OPTIONS.loudness;
   const graph = buildFilterGraph({
-    audioIndex: p.audioIndex, sourceChannels: Math.min(src.channels, 3), layout: p.layout, gains: p.gains,
+    audioIndex: p.audioIndex, sourceChannels: Math.min(src.channels, 3), srcChannels: src.channels, srcMask: p.srcMask, layout: p.layout, gains: p.gains,
     options: p.options, formatId: p.formatId, finalLoudnorm: loudnormFilter(target, p.measured),
   });
   const args = ['-hide_banner', '-y', '-nostdin', '-i', p.input, '-filter_complex', graph];
@@ -240,7 +257,7 @@ function buildAnalysisArgs(p) {
   const src = p.probe.audio[p.audioIndex];
   const target = (p.options && p.options.loudness) || DEFAULT_OPTIONS.loudness;
   const graph = buildFilterGraph({
-    audioIndex: p.audioIndex, sourceChannels: Math.min(src.channels, 3), layout: p.layout, gains: p.gains,
+    audioIndex: p.audioIndex, sourceChannels: Math.min(src.channels, 3), srcChannels: src.channels, srcMask: p.srcMask, layout: p.layout, gains: p.gains,
     options: p.options, formatId: p.formatId, finalLoudnorm: loudnormFilter(target, null),
   });
   return ['-hide_banner', '-nostdin', '-i', p.input, '-filter_complex', graph, '-map', '[out]', '-f', 'null',
@@ -249,9 +266,9 @@ function buildAnalysisArgs(p) {
 
 
 /** Graphe pour la forme d'onde de sortie (6 canaux, gains neutres). */
-function buildWaveformArgs({ input, audioIndex, sourceChannels, layout, options }) {
+function buildWaveformArgs({ input, audioIndex, sourceChannels, srcChannels, srcMask, layout, options }) {
   const zero = {}; LAYOUTS[layout].channels.forEach((c) => { zero[c] = 0; });
-  const graph = buildFilterGraph({ audioIndex, sourceChannels: Math.min(sourceChannels, 3), layout, gains: zero,
+  const graph = buildFilterGraph({ audioIndex, sourceChannels: Math.min(sourceChannels, 3), srcChannels: srcChannels || sourceChannels, srcMask, layout, gains: zero,
     options: Object.assign({}, options, { dialogueBoostDb: 0 }), formatId: 'ac3', waveform: true });
   return ['-v', 'error', '-nostdin', '-i', input, '-filter_complex', graph, '-map', '[out]', '-f', 's16le', '-'];
 }
@@ -265,7 +282,7 @@ function buildSampleArgs(p, inT, len, sampleOut, previewOut) {
   const src = p.probe.audio[p.audioIndex];
   const target = (p.options && p.options.loudness) || DEFAULT_OPTIONS.loudness;
   const graph = buildFilterGraph({
-    audioIndex: p.audioIndex, sourceChannels: Math.min(src.channels, 3), layout: p.layout, gains: p.gains,
+    audioIndex: p.audioIndex, sourceChannels: Math.min(src.channels, 3), srcChannels: src.channels, srcMask: p.srcMask, layout: p.layout, gains: p.gains,
     options: p.options, formatId: p.formatId, finalLoudnorm: loudnormFilter(target, p.measured), previewDownmix: true,
   });
   const a = ['-hide_banner', '-y', '-nostdin', '-ss', String(inT), '-t', String(len), '-i', p.input, '-filter_complex', graph];

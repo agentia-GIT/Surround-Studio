@@ -1,11 +1,11 @@
 'use strict';
 /* Surround Studio — interface (processus de rendu) */
 const $ = (id) => document.getElementById(id);
-const RULER = 24; const SEC = 30; const GAP = 12; const ROW_SRC = 48; const ROW_OUT = 30; const GUTTER = 300; const MAX_SEL = 120;
+const RULER = 24; const SEC = 30; const GAP = 12; const ROW_HEAD = 30; const ROW_CH = 24; const ROW_OUT = 30; const GUTTER = 300; const MAX_SEL = 120;
 const S = {
   eng: null, media: null, convIndex: 0, mute: [], waves: [], audios: [], outWave: null, formatId: 'ac3', layout: '5.1',
   gains: {}, loop: false, zoom: 1, outPath: '', busy: false, losslessKbps: null, estToken: 0, gen: 0, owGen: 0,
-  disabled: [], outMute: {}, outOff: {}, sel: null, sample: null, sampleAudio: null, ab: 'src', stopAtB: false, upd: null,
+  disabled: [], chMute: [], chOff: [], expanded: [], gains2: null, outMute: {}, outOff: {}, ac: null, nodes: [], sel: null, sample: null, sampleAudio: null, ab: 'src', stopAtB: false, upd: null,
 };
 const video = $('video');
 
@@ -23,6 +23,12 @@ const fmtDb = (v) => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(1)
 const ICO_SPK = '<svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9zM16.5 8.5a5 5 0 0 1 0 7"/></svg>';
 const ICO_SPK_OFF = '<svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9zM17 9l5 6M22 9l-5 6"/></svg>';
 const ICO_PWR = '<svg viewBox="0 0 24 24"><path d="M12 3v9M6.4 6.6a8 8 0 1 0 11.2 0"/></svg>';
+const CH_NAMES = { 1: ['M'], 2: ['L', 'R'], 3: ['L', 'R', 'C'], 4: ['L', 'R', 'Ls', 'Rs'], 5: ['L', 'R', 'C', 'Ls', 'Rs'],
+  6: ['L', 'R', 'C', 'LFE', 'Ls', 'Rs'], 7: ['L', 'R', 'C', 'LFE', 'Cs', 'Ls', 'Rs'], 8: ['L', 'R', 'C', 'LFE', 'Lrs', 'Rrs', 'Ls', 'Rs'] };
+const WA2FF = { 8: [0, 1, 2, 3, 6, 7, 4, 5] };         // Web Audio 7.1 : L R C LFE SL SR RL RR
+const MIX = { L: [1, 0], R: [0, 1], C: [0.707, 0.707], LFE: [0.5, 0.5], Ls: [0.707, 0], Rs: [0, 0.707], Lrs: [0.5, 0], Rrs: [0, 0.5], M: [0.8, 0.8], Cs: [0.5, 0.5] };
+const chCount = (a) => Math.min(8, Math.max(1, a.channels || 2));
+const chNames = (a) => CH_NAMES[chCount(a)] || Array.from({ length: chCount(a) }, (_, k) => 'Ch' + (k + 1));
 const CHECK = '<svg viewBox="0 0 24 24"><path d="M5 12l5 5L20 7"/></svg>';
 
 // ---------- Initialisation ----------
@@ -134,6 +140,8 @@ async function loadFile(file) {
     S.zoom = 1; S.sel = null; S.sample = null; S.sampleAudio = null; S.ab = 'src';
     S.convIndex = Math.max(0, m.audio.findIndex((a) => a.channels <= 2));
     S.mute = m.audio.map((_, i) => i !== S.convIndex); S.disabled = m.audio.map(() => false); S.outMute = {}; S.outOff = {};
+    S.chMute = m.audio.map((a) => Array(chCount(a)).fill(false)); S.chOff = m.audio.map((a) => Array(chCount(a)).fill(false)); S.expanded = m.audio.map(() => true);
+    S.nodes.forEach((n) => { try { n.el.pause(); } catch (e) { /* ignore */ } }); S.nodes = [];
     document.body.classList.add('has-media'); $('dropHint').classList.add('hidden');
     $('fileChip').classList.remove('hidden');
     $('fileChip').innerHTML = `<b>${m.name}</b> · ${m.video ? `${m.video.width}×${m.video.height} ${m.video.codec.toUpperCase()} ${m.video.fps.toFixed(3).replace(/\.?0+$/, '')} i/s` : 'audio seul'} · ${fmtSize(m.size)}`;
@@ -162,13 +170,35 @@ async function setVideoSource(url, file) {
   });
 }
 
+function audioCtx() {
+  if (!S.ac) S.ac = new (window.AudioContext || window.webkitAudioContext)();
+  return S.ac;
+}
+// Chaque piste : élément audio -> séparation des canaux -> gain par canal -> downmix stéréo -> sortie
+function buildTrackGraph(i, el) {
+  const a = S.media.audio[i]; const n = chCount(a); const ac = audioCtx(); const names = chNames(a);
+  const src = ac.createMediaElementSource(el); const sp = ac.createChannelSplitter(n); const mg = ac.createChannelMerger(2);
+  src.channelCountMode = 'explicit'; src.channelCount = n; src.channelInterpretation = 'discrete';
+  src.connect(sp);
+  const gains = [];
+  for (let k = 0; k < n; k++) {
+    const ffk = (WA2FF[n] || [])[k] !== undefined ? WA2FF[n][k] : k;       // indice FFmpeg du canal Web Audio k
+    const g = ac.createGain(); sp.connect(g, k); gains[ffk] = g;
+    const [l, r] = MIX[names[ffk]] || [0.5, 0.5];
+    if (l) { const gl = ac.createGain(); gl.gain.value = l; g.connect(gl); gl.connect(mg, 0, 0); }
+    if (r) { const gr = ac.createGain(); gr.gain.value = r; g.connect(gr); gr.connect(mg, 0, 1); }
+  }
+  mg.connect(ac.destination);
+  return gains;
+}
 function onDemuxTrack(v) {
   if (!S.media || v.gen !== S.gen) return;
   S.waves[v.index] = v.wave;
   if (v.ok && v.previewUrl) {
-    const a = new Audio(v.previewUrl); a.preload = 'auto'; a.playbackRate = video.playbackRate;
-    S.audios[v.index] = a; a.currentTime = video.currentTime;
-    if (!video.paused) a.play().catch(() => {});
+    const el = new Audio(v.previewUrl); el.preload = 'auto'; el.playbackRate = video.playbackRate;
+    try { S.nodes[v.index] = { el, gains: buildTrackGraph(v.index, el) }; } catch (e) { S.nodes[v.index] = { el, gains: [] }; }
+    S.audios[v.index] = el; el.currentTime = video.currentTime;
+    if (!video.paused) { audioCtx().resume(); el.play().catch(() => {}); }
     applyAudioState();
   }
   drawTimeline();
@@ -211,6 +241,7 @@ function toggleOut(c, kind) {
   const m = kind === 'mute' ? S.outMute : S.outOff; m[c] = !m[c];
   invalidateSample(); rebuildTimeline();
 }
+const chLongName = (n) => ({ M: 'Mono', L: 'Gauche', R: 'Droite', C: 'Centre', LFE: 'Basses (LFE)', Ls: 'Surround G', Rs: 'Surround D', Lrs: 'Arrière G', Rrs: 'Arrière D', Cs: 'Arrière C' }[n] || n);
 const hasConvTrack = () => !!S.media && S.media.audio.some((_, i) => !S.disabled[i]);
 function updateConvertEnabled() {
   const ok = !!S.media && S.eng.ok && hasConvTrack();
@@ -226,7 +257,7 @@ function computeOutWave() {
   clearTimeout(owTimer);
   const gen = ++S.owGen;
   owTimer = setTimeout(async () => {
-    const w = await window.api.waveformOut({ input: S.media.file, audioIndex: S.convIndex, sourceChannels: srcCh(), layout: S.layout,
+    const w = await window.api.waveformOut({ input: S.media.file, audioIndex: S.convIndex, sourceChannels: srcCh(), srcChannels: srcCh(), srcMask: srcMask(), layout: S.layout,
       options: { dialogueAutoLevel: $('optAuto').checked }, duration: S.media.duration });
     if (gen === S.owGen) { S.outWave = w; drawTimeline(); }
   }, 350);
@@ -238,7 +269,10 @@ function layoutRows() {
   const rows = []; let y = RULER;
   const n = S.media.audio.length;
   rows.push({ type: 'sec', kind: 'src', y, h: SEC, label: 'Source', sub: `son d’origine · ${n} piste${n > 1 ? 's' : ''}` }); y += SEC;
-  S.media.audio.forEach((a, i) => { rows.push({ type: 'src', i, y, h: ROW_SRC }); y += ROW_SRC; });
+  S.media.audio.forEach((a, i) => {
+    rows.push({ type: 'src', i, y, h: ROW_HEAD }); y += ROW_HEAD;
+    if (S.expanded[i]) chNames(a).forEach((nm, k) => { rows.push({ type: 'srcch', i, k, nm, y, h: ROW_CH }); y += ROW_CH; });
+  });
   rows.push({ type: 'gap', y, h: GAP }); y += GAP;
   const f = S.eng.engine.formats[S.formatId];
   rows.push({ type: 'sec', kind: 'out', y, h: SEC, label: 'Sortie', sub: `${f.short} ${S.layout} · issue de la piste #${S.convIndex + 1}` }); y += SEC;
@@ -259,18 +293,28 @@ function rebuildTimeline() {
     d.style.height = r.h + 'px';
     if (r.type === 'src') {
       const a = S.media.audio[r.i]; const isConv = r.i === S.convIndex;
-      const off = S.disabled[r.i]; const mu = S.mute[r.i];
-      d.className = 'g-row src' + (isConv ? ' convert' : '') + (off ? ' disabled' : '');
+      const off = S.disabled[r.i]; const mu = S.mute[r.i]; const ex = S.expanded[r.i];
+      d.className = 'g-row src head' + (isConv ? ' convert' : '') + (off ? ' disabled' : '');
       const lang = a.lang ? ` · ${a.lang.toUpperCase()}` : '';
-      const kind = a.channels === 1 ? 'Mono' : a.channels === 2 ? 'Stéréo' : `${a.channels} canaux`;
-      d.innerHTML = `<button class="pick" title="${off ? 'Piste désactivée' : 'Convertir cette piste'}"><i></i></button>
-        <button class="ibtn mute${mu ? ' on' : ''}" title="${mu ? 'Réactiver le son' : 'Muet à la lecture'}">${mu ? ICO_SPK_OFF : ICO_SPK}</button>
+      const kind = a.channels === 1 ? 'Mono' : a.channels === 2 ? 'Stéréo' : a.channels === 6 ? '5.1' : a.channels === 8 ? '7.1' : `${a.channels} canaux`;
+      d.innerHTML = `<button class="chev${ex ? ' open' : ''}" title="${ex ? 'Replier les canaux' : 'Déplier les canaux'}"><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+        <button class="pick" title="${off ? 'Piste désactivée' : 'Convertir cette piste'}"><i></i></button>
+        <button class="ibtn mute${mu ? ' on' : ''}" title="${mu ? 'Réactiver le son de la piste' : 'Piste muette à la lecture'}">${mu ? ICO_SPK_OFF : ICO_SPK}</button>
         <button class="ibtn off${off ? ' on' : ''}" title="${off ? 'Réactiver la piste' : 'Désactiver la piste (ignorée : ni écoute, ni conversion, ni conservation)'}">${ICO_PWR}</button>
         <div class="lbl"><b>#${r.i + 1}${lang} · ${a.codec.toUpperCase()}</b><span>${kind}${a.bitRate ? ' · ' + Math.round(a.bitRate / 1000) + ' kbps' : ''}${isConv ? ' · À CONVERTIR' : off ? ' · DÉSACTIVÉE' : ''}</span></div>`;
+      d.querySelector('.chev').onclick = () => { S.expanded[r.i] = !S.expanded[r.i]; rebuildTimeline(); };
       d.querySelector('.pick').onclick = () => selectConvTrack(r.i);
       d.querySelector('.mute').onclick = () => toggleMute(r.i);
       d.querySelector('.off').onclick = () => toggleDisable(r.i);
       d.querySelector('.lbl').onclick = () => selectConvTrack(r.i);
+    } else if (r.type === 'srcch') {
+      const trackOff = S.disabled[r.i]; const mu = S.chMute[r.i][r.k]; const off = S.chOff[r.i][r.k];
+      d.className = 'g-row src sub' + (trackOff || off ? ' disabled' : '') + (r.i === S.convIndex ? ' convert-sub' : '');
+      d.innerHTML = `<span class="ch sm">${r.nm}</span><div class="lbl"><b>${chLongName(r.nm)}</b></div>
+        <button class="ibtn mute${mu ? ' on' : ''}" title="${mu ? 'Réactiver ce canal' : 'Canal muet à la lecture'}">${mu ? ICO_SPK_OFF : ICO_SPK}</button>
+        <button class="ibtn off${off ? ' on' : ''}" title="${off ? 'Réactiver ce canal' : 'Désactiver ce canal (exclu de la conversion et de l’écoute)'}">${ICO_PWR}</button>`;
+      d.querySelector('.mute').onclick = () => { S.chMute[r.i][r.k] = !S.chMute[r.i][r.k]; rebuildTimeline(); applyAudioState(); };
+      d.querySelector('.off').onclick = () => { S.chOff[r.i][r.k] = !S.chOff[r.i][r.k]; invalidateSample(); rebuildTimeline(); applyAudioState(); if (r.i === S.convIndex) computeOutWave(); };
     } else {
       const [short, nm, long, role] = CH[r.c];
       const off = !!S.outOff[r.c]; const mu = !!S.outMute[r.c];
@@ -301,12 +345,13 @@ function drawTimeline() { if (drawQueued) return; drawQueued = true; requestAnim
 
 function peaksLane(g, wave, lane, x0, W, vw, y0, lh, k, style) {
   if (!wave) return;
-  const mid = y0 + lh / 2; const amp = (lh - 3) / 2; const B = wave.buckets; const mn = wave.min[lane]; const mx = wave.max[lane];
+  const mid = y0 + lh / 2; const amp = (lh - 3) / 2; const B = wave.buckets;
+  const lanes = lane < 0 ? wave.min.map((_, c) => c) : [lane];
   g.fillStyle = style;
   for (let x = 0; x < vw; x++) {
     const b0 = Math.floor(((x0 + x) / W) * B); const b1 = Math.max(b0 + 1, Math.floor(((x0 + x + 1) / W) * B));
     let lo = 0; let hi = 0;
-    for (let b = b0; b < b1 && b < B; b++) { if (mn[b] < lo) lo = mn[b]; if (mx[b] > hi) hi = mx[b]; }
+    for (const c of lanes) { const mn = wave.min[c]; const mx = wave.max[c]; for (let b = b0; b < b1 && b < B; b++) { if (mn[b] < lo) lo = mn[b]; if (mx[b] > hi) hi = mx[b]; } }
     lo = Math.max(-1, lo * k); hi = Math.min(1, hi * k);
     const top = mid - hi * amp; const bot = mid - lo * amp;
     g.fillRect(x, top, 1, Math.max(1, bot - top));
@@ -339,21 +384,18 @@ function drawNow() {
     }
     g.fillStyle = r.type === 'out' ? '#0e1219' : '#0d1119'; g.fillRect(0, y, vw, r.h - 1);
     g.fillStyle = '#1a2030'; g.fillRect(0, y + r.h - 1, vw, 1);
-    if (r.type === 'src') {
-      const wv = S.waves[r.i]; const isConv = r.i === S.convIndex; const muted = S.mute[r.i]; const dis = S.disabled[r.i];
-      const lanes = wv ? wv.channels : (S.media.audio[r.i].channels === 1 ? 1 : 2); const lh = (r.h - 4) / lanes;
-      g.globalAlpha = dis ? 0.12 : muted ? 0.35 : 1;
-      for (let l = 0; l < lanes; l++) {
-        const ly = y + 2 + l * lh; g.fillStyle = '#1a2030'; g.fillRect(0, ly + lh / 2, vw, 1);
-        if (lanes === 2 || (wv && S.media.audio[r.i].channels > 2)) { g.globalAlpha = 0.9; g.fillStyle = '#5c647a'; g.font = '9px "Segoe UI",sans-serif'; g.fillText(S.media.audio[r.i].channels > 2 ? 'Σ ' + (l ? 'R' : 'L') : (l ? 'R' : 'L'), 5, ly + 9); g.globalAlpha = dis ? 0.12 : muted ? 0.35 : 1; }
-        if (wv) {
-          const gr = g.createLinearGradient(0, ly, 0, ly + lh);
-          if (isConv) { gr.addColorStop(0, '#8b7bff'); gr.addColorStop(0.5, '#35e0c8'); gr.addColorStop(1, '#8b7bff'); } else { gr.addColorStop(0, '#5b6a8f'); gr.addColorStop(1, '#6f7fa6'); }
-          peaksLane(g, wv, l, x0, W, vw, ly, lh, 1, gr);
-        }
-      }
+    if (r.type === 'src' || r.type === 'srcch') {
+      const wv = S.waves[r.i]; const isConv = r.i === S.convIndex; const tm = S.mute[r.i]; const td = S.disabled[r.i];
+      const head = r.type === 'src'; const lane = head ? -1 : r.k;
+      const cm = !head && S.chMute[r.i][r.k]; const co = !head && S.chOff[r.i][r.k];
+      g.globalAlpha = (td || co) ? 0.12 : (tm || cm) ? 0.35 : head && S.expanded[r.i] ? 0.55 : 1;
+      g.fillStyle = '#1a2030'; g.fillRect(0, y + r.h / 2, vw, 1);
+      if (wv) {
+        const gr = g.createLinearGradient(0, y, 0, y + r.h);
+        if (isConv) { gr.addColorStop(0, '#8b7bff'); gr.addColorStop(0.5, '#35e0c8'); gr.addColorStop(1, '#8b7bff'); } else { gr.addColorStop(0, '#5b6a8f'); gr.addColorStop(1, '#6f7fa6'); }
+        peaksLane(g, wv, lane, x0, W, vw, y + 1, r.h - 2, 1, gr);
+      } else if (head) { g.fillStyle = '#5c647a'; g.font = '11px "Segoe UI",sans-serif'; g.fillText('Démux de la piste…', 12, y + r.h / 2 + 4); }
       g.globalAlpha = 1;
-      if (!wv) { g.fillStyle = '#5c647a'; g.font = '11px "Segoe UI",sans-serif'; g.fillText('Démux de la piste…', 12, y + r.h / 2 + 4); }
     } else {
       g.fillStyle = '#1a2030'; g.fillRect(0, y + r.h / 2, vw, 1);
       if (S.outWave) {
@@ -447,7 +489,12 @@ function applyAudioState() {
   const t = video.currentTime || 0;
   const inReg = S.sample && S.sel && t >= S.sel.a && t < S.sel.b;
   const useSample = S.ab === 'conv' && inReg;
-  S.audios.forEach((a, i) => { if (a) a.muted = !!S.mute[i] || !!S.disabled[i] || useSample; });
+  S.nodes.forEach((nd, i) => {
+    if (!nd) return;
+    const trackOff = !!S.mute[i] || !!S.disabled[i] || useSample;
+    nd.el.muted = false;
+    nd.gains.forEach((g, k) => { if (g) g.gain.value = (trackOff || (S.chMute[i] && S.chMute[i][k]) || (S.chOff[i] && S.chOff[i][k])) ? 0 : 1; });
+  });
   const sa = S.sampleAudio;
   if (sa) {
     sa.muted = !useSample;
@@ -475,7 +522,7 @@ function loop() {
   if (!video.paused) rafId = requestAnimationFrame(loop);
 }
 const PLAY = '<path d="M8 5v14l11-7z"/>'; const PAUSE = '<path d="M7 5h4v14H7zM13 5h4v14h-4z"/>';
-video.addEventListener('play', () => { $('icoPlay').innerHTML = PAUSE; syncAudios(true); loop(); });
+video.addEventListener('play', () => { $('icoPlay').innerHTML = PAUSE; if (S.ac) S.ac.resume(); syncAudios(true); loop(); });
 video.addEventListener('pause', () => { $('icoPlay').innerHTML = PLAY; S.audios.forEach((a) => a && a.pause()); if (S.sampleAudio) S.sampleAudio.pause(); tick(); });
 video.addEventListener('seeked', () => { tick(); syncAudios(true); });
 video.addEventListener('ratechange', () => syncAudios(true));
@@ -502,8 +549,10 @@ function act(a) {
 }
 
 // ---------- Conversion ----------
+const srcMask = () => (S.chOff[S.convIndex] || []).map((o) => (o ? 0 : 1));
 function jobParams() {
   return {
+    srcMask: srcMask(),
     input: S.media.file, output: S.outPath, probe: S.media, audioIndex: S.convIndex, formatId: S.formatId, layout: S.layout,
     gains: S.gains, keepOriginal: $('optKeep').checked, keepTracks: S.media.audio.map((_, i) => i).filter((i) => !S.disabled[i]),
     options: { dialogueBoostDb: +$('optBoost').value, dialogueAutoLevel: $('optAuto').checked, loudness: $('optLoud').value,
@@ -608,6 +657,17 @@ function bind() {
   $('btnUpdate').onclick = (e) => { e.stopPropagation(); pop.classList.toggle('hidden'); if (!pop.classList.contains('hidden')) { renderUpdates(); if (!S.upd) checkUpdates(false); } };
   $('updRefresh').onclick = () => checkUpdates(false);
   document.addEventListener('click', (e) => { if (!pop.contains(e.target) && !$('btnUpdate').contains(e.target)) pop.classList.add('hidden'); });
+
+  // hauteur de la table de montage (poignée)
+  try { const h = Number(localStorage.getItem('tlh')); if (h >= 260) $('app').style.setProperty('--tlh', h + 'px'); } catch (e) { /* ignore */ }
+  let gripY = null; let gripH = 0;
+  $('tlGrip').addEventListener('mousedown', (e) => { gripY = e.clientY; gripH = $('timelinePanel').getBoundingClientRect().height; e.preventDefault(); });
+  window.addEventListener('mousemove', (e) => {
+    if (gripY === null) return;
+    const h = Math.max(260, Math.min(window.innerHeight - 280, gripH + (gripY - e.clientY)));
+    $('app').style.setProperty('--tlh', h + 'px'); drawTimeline();
+  });
+  window.addEventListener('mouseup', () => { if (gripY !== null) { gripY = null; try { localStorage.setItem('tlh', String(Math.round($('timelinePanel').getBoundingClientRect().height))); } catch (e) { /* ignore */ } } });
 
   // timeline : défilement, zoom, scrub, sélection
   const sc = $('tlScroll');
