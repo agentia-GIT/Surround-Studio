@@ -214,7 +214,22 @@ function onDemuxTrack(v) {
   drawTimeline();
 }
 
+const chKind = (a) => (a.channels === 1 ? 'Mono' : a.channels === 2 ? 'Stéréo' : a.channels === 6 ? '5.1' : a.channels === 8 ? '7.1' : a.channels + ' canaux');
+function renderSrcPick() {
+  const sel = $('srcPick'); if (!S.media) return;
+  sel.innerHTML = '';
+  S.media.audio.forEach((a, i) => {
+    const o = document.createElement('option'); o.value = i; o.disabled = !!S.disabled[i];
+    o.textContent = `#${i + 1} · ${a.lang ? a.lang.toUpperCase() + ' · ' : ''}${a.codec.toUpperCase()} · ${chKind(a)}${a.bitRate ? ' · ' + Math.round(a.bitRate / 1000) + ' kbps' : ''}`;
+    sel.appendChild(o);
+  });
+  sel.value = String(S.convIndex);
+  const n = S.media.audio.length;
+  sel.disabled = n < 2;
+  $('srcPickHint').textContent = n < 2 ? 'Une seule piste audio dans ce fichier.' : `${n} pistes audio détectées — choisissez celle à convertir (écoute et table de montage suivent).`;
+}
 function updateSrcInfo() {
+  renderSrcPick();
   const a = S.media.audio[S.convIndex];
   const badges = [`<span class="badge acc">Conversion : piste #${S.convIndex + 1}</span>`, `<span class="badge">${a.channels === 1 ? 'Mono' : a.channels === 2 ? 'Stéréo' : a.channels + ' canaux'}</span>`,
     `<span class="badge">${a.codec.toUpperCase()}</span>`, `<span class="badge">${(a.sampleRate / 1000).toFixed(1).replace('.0', '')} kHz</span>`];
@@ -659,6 +674,7 @@ function bind() {
   $('speed').onchange = (e) => { video.playbackRate = +e.target.value; };
   $('optBoost').oninput = (e) => { $('outBoost').textContent = '+' + e.target.value.replace('.', ',') + ' dB'; invalidateSample(); rebuildTimeline(); };
   $('optAuto').onchange = () => { invalidateSample(); rebuildTimeline(); computeOutWave(); };
+  $('srcPick').onchange = (e) => { const i = +e.target.value; selectConvTrack(i); S.mute[i] = false; rebuildTimeline(); applyAudioState(); };
   $('optKeep').onchange = updateEstimate; $('optLoud').onchange = invalidateSample;
   $('optDown').onchange = () => { S.nodes.forEach((n) => n && applyMixTable(n.gains)); invalidateSample(); computeOutWave(); };
   $('zIn').onclick = () => zoomBy(1.6); $('zOut').onclick = () => zoomBy(1 / 1.6); $('zFit').onclick = () => { S.zoom = 1; $('tlScroll').scrollLeft = 0; drawTimeline(); };

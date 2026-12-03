@@ -212,3 +212,12 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;heigh
 .chev.open svg{transform:rotate(90deg)}
 .g-row.sub .ibtn{width:24px;height:20px}
 .g-row.sub .ibtn svg{width:12px;height:12px}
+
+.src-pick{display:flex;flex-direction:column;gap:6px;margin-bottom:14px;padding-bottom:14px;border-bottom:1px solid var(--line,#232a3a)}
+.src-pick h3{margin:0}
+.src-pick select{width:100%;padding:8px 10px;border-radius:9px;background:#0f1320;border:1px solid #2a3248;color:var(--txt,#e6eaf5);font:inherit;font-size:13px}
+.src-pick select:focus{outline:none;border-color:var(--acc)}
+.src-pick .hint{font-size:11.5px;color:var(--dim)}
+.opts .row:has(select){grid-template-columns:112px minmax(0,1fr)}
+.opts .row select{min-width:0;width:100%;text-overflow:ellipsis}
+.export{overflow-x:hidden}

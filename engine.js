@@ -74,8 +74,8 @@ const DEFAULT_OPTIONS = { dialogueBoostDb: 4, dialogueAutoLevel: true, loudness:
 //  itu    : standard ITU-R BS.775 / ATSC A/52 — centre -3 dB, LFE exclu
 //  dialog : dialogues renforcés — centre +3 dB (1,414), avants -3 dB, LFE à 0,5 (inspiré du gist MikeWeiZhou)
 const DOWNMIX_PRESETS = {
-  itu: { label: 'Standard ITU (centre −3 dB, LFE exclu)', front: 0.7, center: 0.5, lfe: 0, surround: 0.5, side71: 0.35 },
-  dialog: { label: 'Dialogues renforcés (centre +3 dB, LFE inclus)', front: 0.707, center: 1.414, lfe: 0.5, surround: 0.5, side71: 0.5 },
+  itu: { label: 'Standard ITU (centre −3 dB)', front: 0.7, center: 0.5, lfe: 0, surround: 0.5, side71: 0.35 },
+  dialog: { label: 'Dialogues renforcés (+3 dB)', front: 0.707, center: 1.414, lfe: 0.5, surround: 0.5, side71: 0.5 },
 };
 /** Coefficients [indiceCanal, gainG, gainD] selon le nombre de canaux source (ordre FFmpeg). */
 function downmixTerms(presetId, n) {
