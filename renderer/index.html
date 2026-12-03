@@ -15,6 +15,7 @@
   <button id="btnOpen" class="btn ghost nodrag"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Ouvrir une vidéo</button>
   <div id="fileChip" class="chip hidden nodrag"></div>
   <div class="spacer"></div>
+  <button id="btnHw" class="iconbtn nodrag" title="Matériel et puissance de traitement"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 2.5v3M15 2.5v3M9 18.5v3M15 18.5v3M2.5 9h3M2.5 15h3M18.5 9h3M18.5 15h3"/></svg></button>
   <button id="btnUpdate" class="iconbtn nodrag" title="Mises à jour (application et FFmpeg)"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 1-15.5 6.2M3 12A9 9 0 0 1 18.5 5.8M18 2v4h-4M6 22v-4h4"/></svg><i id="updDot" class="dot-badge hidden"></i></button>
   <div id="engineState" class="pill nodrag">FFmpeg…</div>
 </header>
@@ -23,6 +24,20 @@
   <div class="pop-head"><b>Mises à jour</b><button class="btn ghost small" id="updRefresh">Vérifier</button></div>
   <div class="upd-row" id="updApp"></div>
   <div class="upd-row" id="updFf"></div>
+</div>
+<div id="hwPanel" class="popover hw hidden">
+  <div class="pop-head"><b>Matériel &amp; puissance</b><button class="btn ghost small" id="hwAuto" title="Réglage conseillé pour cette machine">Auto</button></div>
+  <div class="hw-grid">
+    <div class="hw-item"><span class="k">CPU</span><span class="v" id="hwCpu">…</span></div>
+    <div class="hw-item"><span class="k">RAM</span><span class="v" id="hwRam">…</span><div class="meter"><i id="hwRamBar"></i></div></div>
+    <div class="hw-item"><span class="k">GPU</span><span class="v" id="hwGpu">…</span></div>
+  </div>
+  <div class="gauge-wrap">
+    <svg id="gauge" viewBox="-24 0 328 214" role="slider" tabindex="0" aria-label="Puissance de traitement" aria-valuemin="10" aria-valuemax="100" aria-valuenow="75"></svg>
+  </div>
+  <div class="hw-presets" id="hwPresets"></div>
+  <div class="hw-effect" id="hwEffect"></div>
+  <div class="hw-note">Le traitement audio de FFmpeg (filtres, AC-3, DTS, TrueHD) s’exécute sur le processeur : la puissance règle les threads, les pistes lues en parallèle et la priorité du processus. Le GPU est détecté mais ne sert pas à l’audio.</div>
 </div>
 <div id="updToast" class="toast hidden"><span id="toastText"></span><button class="btn small accent" id="toastGo">Mettre à jour</button><button class="btn ghost small" id="toastLater">Plus tard</button></div>
 <main id="app">
@@ -34,7 +49,6 @@
         <h2>Déposez une vidéo ici</h2>
         <p>Pistes audio mono ou stéréo · MKV, MP4, AVI, MOV, TS…</p>
       </div>
-      <div id="loading" class="loading hidden"><div class="spin"></div><span id="loadingText">Chargement…</span></div>
       <div class="tc-overlay"><span id="tcBig">00:00:00:00</span></div>
     </div>
     <div class="transport" id="transport">
@@ -135,6 +149,29 @@
     </div>
   </section>
 </main>
+<div id="busy" class="busy hidden" role="alertdialog" aria-modal="true" aria-labelledby="busyTitle" aria-live="polite">
+  <div class="busy-card" tabindex="-1">
+    <div class="ringwrap">
+      <svg class="ring" id="busyRing" viewBox="0 0 200 200" aria-hidden="true">
+        <defs>
+          <linearGradient id="rg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8b7bff"/><stop offset="1" stop-color="#35e0c8"/></linearGradient>
+          <filter id="rglow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="3.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+        </defs>
+        <circle class="r-dots" cx="100" cy="100" r="95"/>
+        <circle class="r-track" cx="100" cy="100" r="82"/>
+        <circle class="r-bar" id="busyBar" cx="100" cy="100" r="82" pathLength="100"/>
+      </svg>
+      <div class="r-center">
+        <div class="r-pct" id="busyPctBox"><b id="busyPct">0</b><span>%</span></div>
+        <div class="eq" id="busyEq"><i></i><i></i><i></i><i></i><i></i></div>
+      </div>
+    </div>
+    <h2 id="busyTitle">Chargement</h2>
+    <p id="busySub"></p>
+    <p id="busyEta" class="eta"></p>
+    <button id="busyCancel" class="btn danger hidden">Annuler</button>
+  </div>
+</div>
 <script src="app.js"></script>
 </body>
 </html>

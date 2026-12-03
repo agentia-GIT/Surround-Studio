@@ -26,6 +26,7 @@
       "preload.js",
       "engine.js",
       "probe.js",
+      "hw.js",
       "renderer/**/*",
       "build/icon.png",
       "package.json",

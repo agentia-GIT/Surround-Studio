@@ -7,6 +7,7 @@ const { spawn } = require('child_process');
 const { pathToFileURL } = require('url');
 const E = require('./engine');
 const { probe } = require('./probe');
+const HW = require('./hw');
 
 // ---------- Localisation de FFmpeg : dossier "codec" à côté de l'exe, sinon variables d'env / PATH ----------
 function findBin(name) {
@@ -27,6 +28,36 @@ const FFPROBE = () => findBin('ffprobe');
 let win;
 let currentJob = null;
 
+// ---------- Puissance de traitement (réglage utilisateur, conservé entre les lancements) ----------
+let hwInfoP = null; let power = null; let ffGlobalThreads = false;
+const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
+function loadSettings() { try { return JSON.parse(fs.readFileSync(settingsFile(), 'utf8')); } catch (e) { return {}; } }
+function saveSettings() { try { fs.mkdirSync(path.dirname(settingsFile()), { recursive: true }); fs.writeFileSync(settingsFile(), JSON.stringify({ power })); } catch (e) { /* ignore */ } }
+const getHw = () => { if (!hwInfoP) hwInfoP = HW.detect(app); return hwInfoP; };
+let hwSync = null;   // copie synchrone du matériel une fois détecté
+function currentProfile() {
+  const hw = hwSync || { cpu: { threads: os.cpus().length || 1 }, totalMem: os.totalmem() };
+  return HW.profile(power == null ? 75 : power, hw, os.freemem());
+}
+// Les options -filter_threads / -filter_complex_threads ne sont injectées que si cette version de FFmpeg les accepte
+function probeThreadOptions() {
+  try {
+    const p = spawn(FFMPEG(), ['-hide_banner', '-v', 'error', '-f', 'lavfi', '-i', 'anullsrc', '-t', '0.01', '-filter_threads', '2', '-filter_complex_threads', '2', '-f', 'null', '-'], { windowsHide: true });
+    p.on('error', () => { ffGlobalThreads = false; });
+    p.on('close', (c) => { ffGlobalThreads = c === 0; });
+  } catch (e) { ffGlobalThreads = false; }
+}
+/** Ajoute les options de threads (selon la puissance) avant la première entrée. */
+function tuneArgs(args) {
+  const i = args.indexOf('-i'); if (i < 0) return args;
+  const n = String(currentProfile().threads);
+  const pre = ['-threads', n];
+  if (ffGlobalThreads) pre.unshift('-filter_threads', n, '-filter_complex_threads', n);
+  const out = args.slice(); out.splice(i, 0, ...pre); return out;
+}
+function setPrio(p) { try { if (p && p.pid) os.setPriority(p.pid, HW.PRIORITY[currentProfile().priority]); } catch (e) { /* ignore */ } }
+const spawnFF = (args, opts = {}) => { const a = tuneArgs(args); if (process.env.SS_DEBUG) console.log('FF', a.slice(0, 12).join(' ')); const p = spawn(FFMPEG(), a, { windowsHide: true, ...opts }); setPrio(p); return p; };
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1480, height: 940, minWidth: 1180, minHeight: 760, backgroundColor: '#0b0d12', show: true,
@@ -44,12 +75,16 @@ function createWindow() {
 // Une seule instance : un second lancement ramène la fenêtre existante au premier plan
 if (!app.requestSingleInstanceLock()) { app.exit(0); } else {
   app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
-  app.whenReady().then(createWindow);
+  app.whenReady().then(() => {
+    const s = loadSettings(); if (typeof s.power === 'number') power = s.power;
+    createWindow(); probeThreadOptions();
+    getHw().then((h) => { hwSync = h; if (power == null) power = HW.recommended(h); });
+  });
 }
 process.on('uncaughtException', (e) => { try { dialog.showErrorBox('Surround Studio', String(e && e.stack || e)); } catch (x) { /* ignore */ } });
 // Fermeture : on arrête tous les processus FFmpeg puis on quitte réellement (aucun processus résiduel)
 app.on('window-all-closed', () => {
-  [currentJob, demuxProc, outWaveProc].forEach((p) => { try { if (p) p.kill(); } catch (e) { /* ignore */ } });
+  [currentJob, outWaveProc, ...demuxProcs].forEach((p) => { try { if (p) p.kill(); } catch (e) { /* ignore */ } });
   app.exit(0);
 });
 
@@ -58,7 +93,8 @@ const send = (ch, payload) => { if (win && !win.isDestroyed()) win.webContents.s
 // ---------- Utilitaires ----------
 function runCollect(bin, args, onLine, opts = {}) {
   return new Promise((resolve, reject) => {
-    const p = spawn(bin, args, { windowsHide: true });
+    const ff = bin === FFMPEG();
+    const p = ff ? spawnFF(args) : spawn(bin, args, { windowsHide: true });
     let err = '';
     let buf = '';
     p.stdout.on('data', (d) => {
@@ -151,27 +187,32 @@ const tempFiles = new Set();
 const tmpName = (name) => { const p = path.join(os.tmpdir(), `surround-${process.pid}-${Date.now()}-${name}`); tempFiles.add(p); return p; };
 app.on('will-quit', () => { tempFiles.forEach((f) => { try { fs.unlinkSync(f); } catch (e) { /* ignore */ } }); });
 
-// Démux de toutes les pistes audio : aperçu AAC (écoute) + forme d'onde, piste par piste
-let demuxGen = 0; let demuxProc = null;
+// Démux de toutes les pistes audio : aperçu AAC (écoute) + forme d'onde. Plusieurs pistes en parallèle selon la puissance choisie.
+let demuxGen = 0; const demuxProcs = new Set();
+const throttled = (fn, ms = 90) => { let last = 0; return (...a) => { const n = Date.now(); if (n - last >= ms) { last = n; fn(...a); } }; };
 ipcMain.handle('media:demux', async (_e, { file, tracks, duration, gen }) => {
-  demuxGen = gen; if (demuxProc) { try { demuxProc.kill(); } catch (e) { /* ignore */ } }
-  for (const t of tracks) {
-    if (demuxGen !== gen) return false;
+  demuxGen = gen; demuxProcs.forEach((p) => { try { p.kill(); } catch (e) { /* ignore */ } }); demuxProcs.clear();
+  const demuxOne = async (t) => {
     const ch = [1, 2, 3, 4, 5, 6, 8].includes(t.channels) ? t.channels : (t.channels === 7 ? 8 : t.channels > 8 ? 8 : 2); const preview = tmpName(`src${t.index}.m4a`);
     const peaks = makePeaks(ch, duration * 4000, bucketsFor(duration));
+    const expected = Math.max(1, duration * 4000 * 2 * ch); let got = 0;
+    const report = throttled((v) => send('demux:progress', { gen, index: t.index, value: v }));
     const args = ['-v', 'error', '-nostdin', '-i', file,
       '-map', `0:a:${t.index}`, '-vn', '-ac', String(ch), '-c:a', 'aac', '-b:a', `${Math.max(64, 48 * ch)}k`, '-ar', '48000', '-f', 'ipod', preview,
       '-map', `0:a:${t.index}`, '-ac', String(ch), '-ar', '4000', '-f', 's16le', '-'];
     const ok = await new Promise((resolve) => {
-      const p = spawn(FFMPEG(), args, { windowsHide: true }); demuxProc = p;
-      p.stdout.on('data', (d) => peaks.push(d));
+      const p = spawnFF(args); demuxProcs.add(p);
+      p.stdout.on('data', (d) => { peaks.push(d); got += d.length; report(Math.min(0.99, got / expected)); });
       p.stderr.on('data', () => {});
-      p.on('error', () => resolve(false)); p.on('close', (code) => resolve(code === 0));
+      p.on('error', () => { demuxProcs.delete(p); resolve(false); }); p.on('close', (code) => { demuxProcs.delete(p); resolve(code === 0); });
     });
-    if (demuxGen !== gen) return false;
+    if (demuxGen !== gen) return;
     send('demux:track', { gen, index: t.index, ok, channels: ch, wave: ok ? peaks.result() : null, previewUrl: ok ? pathToFileURL(preview).href : null });
-  }
-  return true;
+  };
+  let next = 0;
+  const worker = async () => { while (demuxGen === gen) { const t = tracks[next++]; if (!t) return; await demuxOne(t); } };
+  await Promise.all(Array.from({ length: Math.min(currentProfile().parallel, tracks.length) }, worker));
+  return demuxGen === gen;
 });
 
 // Forme d'onde de la sortie : 6 canaux traités avec gains neutres (l'interface applique ensuite les dB)
@@ -180,12 +221,21 @@ ipcMain.handle('media:waveformOut', (_e, p) => new Promise((resolve) => {
   if (outWaveProc) { try { outWaveProc.kill(); } catch (e) { /* ignore */ } }
   const ch = E.LAYOUTS[p.layout].channels.length;
   const peaks = makePeaks(ch, p.duration * 4000, bucketsFor(p.duration));
-  const proc = spawn(FFMPEG(), E.buildWaveformArgs(p), { windowsHide: true }); outWaveProc = proc;
-  proc.stdout.on('data', (d) => peaks.push(d));
+  const expected = Math.max(1, p.duration * 4000 * 2 * ch); let got = 0;
+  const report = throttled((v) => send('wave:progress', { value: v }));
+  const proc = spawnFF(E.buildWaveformArgs(p)); outWaveProc = proc;
+  proc.stdout.on('data', (d) => { peaks.push(d); got += d.length; report(Math.min(0.99, got / expected)); });
   proc.stderr.on('data', () => {});
   proc.on('error', () => resolve(null));
   proc.on('close', (code, sig) => resolve(code === 0 ? peaks.result() : null));
 }));
+
+// Matériel détecté et réglage de puissance
+ipcMain.handle('hw:info', async () => {
+  const h = await getHw(); hwSync = h;
+  return { cpu: h.cpu, totalMem: h.totalMem, freeMem: os.freemem(), gpus: h.gpus, platform: h.platform, power: currentProfile().power, profile: currentProfile(), recommended: HW.recommended(h) };
+});
+ipcMain.handle('hw:set', (_e, v) => { power = Math.max(10, Math.min(100, Math.round(+v || 75))); saveSettings(); return { power, profile: currentProfile() }; });
 
 // Proxy de prévisualisation (sans piste audio) quand Chromium ne sait pas lire le codec
 ipcMain.handle('media:proxy', async (_e, file) => {

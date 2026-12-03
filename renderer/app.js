@@ -39,9 +39,15 @@ const CHECK = '<svg viewBox="0 0 24 24"><path d="M5 12l5 5L20 7"/></svg>';
   buildFormats(); fillLoudness(); bind();
   window.api.onProgress(({ phase, value }) => {
     $('jobPhase').textContent = phase; $('jobPct').textContent = Math.round(value * 100) + ' %'; $('jobBar').style.width = value * 100 + '%';
+    if (busy.has('job')) busy.set('job', { sub: phase, value });
   });
   window.api.onDemux(onDemuxTrack);
+  window.api.onDemuxProgress((v) => { if (S.load && v.gen === S.load.gen) { S.load.prog[v.index] = Math.max(S.load.prog[v.index] || 0, v.value); loadProgress(); } });
+  window.api.onWaveProgress((v) => {
+    if (S.load && !S.load.outDone) { S.load.out = Math.max(S.load.out, v.value); loadProgress(); } else if (busy.has('wave')) busy.set('wave', { value: v.value });
+  });
   window.api.onUpdateProgress(onUpdateProgress);
+  loadHw();
   setTimeout(() => checkUpdates(true), 2500);
 })();
 
@@ -128,14 +134,16 @@ function measureLossless() {
   const f = S.eng.engine.formats[S.formatId]; if (!S.media || !f.lossless) return;
   const token = ++S.estToken; clearTimeout(measureTimer);
   measureTimer = setTimeout(async () => {
+    busy.begin('est', { title: 'Estimation du poids', sub: 'Encodage d’un extrait de 20 s…', value: null, delay: 400 });
     const k = await window.api.estimate(jobParams());
-    if (token === S.estToken && k) { S.losslessKbps = k; updateEstimate(); }
+    if (token === S.estToken) { busy.end('est'); if (k) { S.losslessKbps = k; updateEstimate(); } }
   }, 500);
 }
 
 // ---------- Chargement d'un média ----------
 async function loadFile(file) {
-  if (!file || S.busy) return;
+  if (!file || S.busy || busy.blocking()) return;
+  S.load = null;
   showLoading('Analyse du fichier…');
   try {
     const m = await window.api.probe(file);
@@ -156,10 +164,24 @@ async function loadFile(file) {
     updateConvertEnabled(); $('result').classList.add('hidden');
     $('tcTotal').textContent = timecode(m.duration, fps());
     // démux de toutes les pistes (aperçu + forme d'onde), puis forme d'onde de sortie
-    window.api.demux({ file: m.file, tracks: m.audio.map((a) => ({ index: a.index, channels: a.channels })), duration: m.duration, gen: S.gen });
+    const gen = S.gen;
+    S.load = { gen, n: m.audio.length, prog: m.audio.map(() => 0), done: m.audio.map(() => false), out: 0, outDone: false };
+    busy.set('load', { title: 'Chargement des pistes', value: 0 }); loadProgress();
+    window.api.demux({ file: m.file, tracks: m.audio.map((a) => ({ index: a.index, channels: a.channels })), duration: m.duration, gen })
+      .then(() => { if (S.load && S.load.gen === gen) { S.load.done.fill(true); S.load.prog.fill(1); loadProgress(); } });
     computeOutWave();
-  } catch (e) { showResult(`Impossible d’ouvrir le fichier :\n${e.message}`, true); }
-  hideLoading();
+  } catch (e) { S.load = null; showResult(`Impossible d’ouvrir le fichier :\n${e.message}`, true); }
+  if (!S.load) hideLoading();
+}
+// Progression globale du chargement : pistes source (démux + forme d'onde) + forme d'onde de sortie
+function loadProgress() {
+  const L = S.load; if (!L) return;
+  const sum = L.prog.reduce((x, y) => x + y, 0) + (L.outDone ? 1 : L.out);
+  const value = Math.min(1, sum / (L.n + 1));
+  const nDone = L.done.filter(Boolean).length;
+  const parts = [`Pistes source ${nDone}/${L.n}`, L.outDone ? 'sortie prête' : `forme d’onde de sortie ${Math.round(L.out * 100)} %`];
+  if (nDone >= L.n && L.outDone) { S.load = null; busy.end('load'); return; }
+  busy.set('load', { title: 'Chargement des pistes', sub: parts.join(' · '), value });
 }
 
 async function setVideoSource(url, file) {
@@ -204,6 +226,7 @@ function applyMixTable(gains) {
 function onDemuxTrack(v) {
   if (!S.media || v.gen !== S.gen) return;
   S.waves[v.index] = v.wave;
+  if (S.load && S.load.gen === v.gen) { S.load.done[v.index] = true; S.load.prog[v.index] = 1; }
   if (v.ok && v.previewUrl) {
     const el = new Audio(v.previewUrl); el.preload = 'auto'; el.playbackRate = video.playbackRate;
     try { S.nodes[v.index] = { el, gains: buildTrackGraph(v.index, el) }; } catch (e) { S.nodes[v.index] = { el, gains: [] }; }
@@ -212,6 +235,7 @@ function onDemuxTrack(v) {
     applyAudioState();
   }
   drawTimeline();
+  loadProgress();
 }
 
 const chKind = (a) => (a.channels === 1 ? 'Mono' : a.channels === 2 ? 'Stéréo' : a.channels === 6 ? '5.1' : a.channels === 8 ? '7.1' : a.channels + ' canaux');
@@ -281,10 +305,15 @@ function computeOutWave() {
   S.outWave = null; drawTimeline();
   clearTimeout(owTimer);
   const gen = ++S.owGen;
+  const loading = !!S.load && !S.load.outDone;
+  if (!loading) busy.begin('wave', { title: 'Mise à jour des pistes', sub: 'Calcul de la forme d’onde de sortie…', value: 0, delay: 300 });
   owTimer = setTimeout(async () => {
     const w = await window.api.waveformOut({ input: S.media.file, audioIndex: S.convIndex, sourceChannels: srcCh(), srcChannels: srcCh(), srcMask: srcMask(), layout: S.layout,
       options: { dialogueAutoLevel: $('optAuto').checked, downmix: $('optDown').value }, duration: S.media.duration });
-    if (gen === S.owGen) { S.outWave = w; drawTimeline(); }
+    if (gen === S.owGen) {
+      S.outWave = w; drawTimeline();
+      if (loading && S.load) { S.load.outDone = true; S.load.out = 1; loadProgress(); } else busy.end('wave');
+    }
   }, 350);
 }
 
@@ -494,8 +523,9 @@ async function testSample() {
   $('jobBar').style.width = '0%'; $('jobPhase').textContent = 'Échantillon…';
   const sampleOut = S.outPath.replace(/\.mkv$/i, '') + '.ECHANTILLON.mkv';
   const sel = { ...S.sel };
+  busy.begin('job', { title: 'Test de l’échantillon', sub: 'Préparation…', value: 0, cancel: () => window.api.cancel() });
   const r = await window.api.sample({ ...jobParams(), sampleOut, inT: sel.a, len: sel.b - sel.a });
-  S.busy = false; updateConvertEnabled(); $('jobBox').classList.add('hidden');
+  busy.end('job'); S.busy = false; updateConvertEnabled(); $('jobBox').classList.add('hidden');
   if (r.ok && S.sel && Math.abs(S.sel.a - sel.a) < 1e-6) {
     S.sample = { file: r.sampleOut, size: r.size }; S.sampleAudio = new Audio(r.previewUrl); S.sampleAudio.preload = 'auto';
     S.ab = 'conv'; S.stopAtB = true;
@@ -590,8 +620,9 @@ async function convert() {
   S.busy = true; video.pause(); updateSelUi();
   $('btnConvert').disabled = true; $('jobBox').classList.remove('hidden'); $('result').classList.add('hidden');
   $('jobBar').style.width = '0%'; $('jobPhase').textContent = 'Préparation…';
+  busy.begin('job', { title: 'Conversion en cours', sub: 'Préparation…', value: 0, cancel: () => window.api.cancel() });
   const r = await window.api.start(jobParams());
-  S.busy = false; updateConvertEnabled(); $('jobBox').classList.add('hidden');
+  busy.end('job'); S.busy = false; updateConvertEnabled(); $('jobBox').classList.add('hidden');
   if (r.ok) {
     const s = r.sync; const good = s.durationDeltaMs <= 50 && s.startDeltaMs <= 50;
     const html = `<b class="ok">Conversion terminée</b><br>Fichier : <b>${r.output.split(/[\\/]/).pop()}</b> · ${fmtSize(r.size)}<br>` +
@@ -608,8 +639,8 @@ function showResult(html, err, isHtml) {
   const el = $('result'); el.classList.remove('hidden'); el.classList.toggle('err', !!err);
   if (err || !isHtml) el.textContent = html; else el.innerHTML = html;
 }
-function showLoading(t) { $('loadingText').textContent = t; $('loading').classList.remove('hidden'); }
-function hideLoading() { $('loading').classList.add('hidden'); }
+function showLoading(t) { if (busy.has('load')) busy.set('load', { sub: t }); else busy.begin('load', { title: 'Chargement du fichier', sub: t, value: null }); }
+function hideLoading() { busy.end('load'); }
 
 // ---------- Mises à jour ----------
 async function checkUpdates(silent) {
@@ -644,18 +675,157 @@ function renderUpdates() {
   if ($('doUpdFf')) $('doUpdFf').onclick = updateFfmpeg;
 }
 function onUpdateProgress({ what, value }) {
+  if (busy.has('update')) busy.set('update', { value });
   const el = $(what === 'app' ? 'pgApp' : 'pgFf'); if (!el) return;
   el.classList.remove('hidden'); el.firstElementChild.style.width = (value * 100) + '%';
 }
 async function updateApp() {
-  $('doUpdApp').disabled = true; const r = await window.api.updateApp();
+  $('doUpdApp').disabled = true;
+  busy.begin('update', { title: 'Mise à jour de l’application', sub: 'Téléchargement de la nouvelle version…', value: 0 });
+  const r = await window.api.updateApp();
+  if (!r.ok) busy.end('update'); else busy.set('update', { sub: 'Mise à jour installée : redémarrage…', value: 1 });
   if (!r.ok) { $('updApp').insertAdjacentHTML('beforeend', `<div class="s bad">${r.error}</div>`); $('doUpdApp').disabled = false; } else $('updApp').insertAdjacentHTML('beforeend', '<div class="s ok">Mise à jour installée : redémarrage…</div>');
 }
 async function updateFfmpeg() {
   if (S.busy) { $('updFf').insertAdjacentHTML('beforeend', '<div class="s bad">Une conversion est en cours.</div>'); return; }
-  $('doUpdFf').disabled = true; const r = await window.api.updateFfmpeg();
+  $('doUpdFf').disabled = true;
+  busy.begin('update', { title: 'Mise à jour de FFmpeg', sub: 'Téléchargement et installation…', value: 0 });
+  const r = await window.api.updateFfmpeg(); busy.end('update');
   if (!r.ok) { $('updFf').insertAdjacentHTML('beforeend', `<div class="s bad">${r.error}</div>`); $('doUpdFf').disabled = false; return; }
   await refreshInfo(); await checkUpdates(true);
+}
+
+
+// ---------- Écran de progression bloquant ----------
+const BUSY_PRIO = { job: 5, update: 4, load: 3, wave: 2, est: 1 };
+const busy = {
+  tasks: new Map(), timer: null, shown: null,
+  begin(key, o) { this.tasks.set(key, { key, title: '', sub: '', value: null, cancel: null, delay: 0, t0: performance.now(), ...o, showAt: performance.now() + (o.delay || 0) }); this.render(); },
+  set(key, o) { const t = this.tasks.get(key); if (!t) return; Object.assign(t, o); this.render(); },
+  end(key) { if (this.tasks.delete(key)) this.render(); },
+  has(key) { return this.tasks.has(key); },
+  top() {
+    const now = performance.now();
+    return [...this.tasks.values()].filter((t) => t.showAt <= now).sort((a, b) => BUSY_PRIO[b.key] - BUSY_PRIO[a.key])[0] || null;
+  },
+  blocking() { return !!this.shown; },
+  render() {
+    clearTimeout(this.timer);
+    const now = performance.now();
+    const waiting = [...this.tasks.values()].filter((t) => t.showAt > now);
+    if (waiting.length) this.timer = setTimeout(() => this.render(), Math.max(10, Math.min(...waiting.map((t) => t.showAt)) - now + 5));
+    paintBusy(this.top());
+  },
+};
+const fmtEta = (s) => (s < 60 ? `${Math.max(1, Math.round(s))} s` : `${Math.floor(s / 60)} min ${String(Math.round(s % 60)).padStart(2, '0')} s`);
+function paintBusy(t) {
+  const el = $('busy'); const was = !!busy.shown; busy.shown = t;
+  const inertIds = ['titlebar', 'app', 'updPanel', 'hwPanel', 'updToast'];
+  if (!t) {
+    el.classList.add('hidden'); inertIds.forEach((id) => { $(id).inert = false; });
+    return;
+  }
+  if (!was) {
+    el.classList.remove('hidden'); inertIds.forEach((id) => { $(id).inert = true; });
+    $('updPanel').classList.add('hidden'); $('hwPanel').classList.add('hidden');
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    el.querySelector('.busy-card').focus();
+  }
+  const indet = t.value === null || t.value === undefined;
+  $('busyTitle').textContent = t.title; $('busySub').textContent = t.sub || '';
+  $('busyRing').classList.toggle('indet', indet); document.querySelector('.ringwrap').classList.toggle('indet', indet);
+  if (!indet) {
+    const v = Math.max(0, Math.min(1, t.value));
+    $('busyBar').style.strokeDashoffset = String(100 - v * 100); $('busyPct').textContent = String(Math.round(v * 100));
+    const el2 = (performance.now() - t.t0) / 1000;
+    $('busyEta').textContent = v > 0.03 && el2 > 3 && v < 0.995 ? `Temps restant estimé : ${fmtEta(el2 * (1 - v) / v)}` : '';
+  } else { $('busyBar').style.strokeDashoffset = '0'; $('busyEta').textContent = ''; }
+  $('busyCancel').classList.toggle('hidden', !t.cancel);
+}
+
+// ---------- Matériel et puissance de traitement ----------
+const MODES = [[38, 'ÉCO'], [63, 'ÉQUILIBRÉ'], [88, 'PERFORMANCE'], [101, 'MAXIMUM']];
+const PRESETS = [['Éco', 25], ['Équilibré', 50], ['Performance', 75], ['Max', 100]];
+const G = { cx: 140, cy: 152, R: 100 };
+const gPoint = (v, r) => { const th = Math.PI * (1 - v / 100); return [G.cx + r * Math.cos(th), G.cy - r * Math.sin(th)]; };
+let hwTimer;
+function buildGauge() {
+  const svg = $('gauge'); const NS = 'http://www.w3.org/2000/svg';
+  const add = (name, attrs, text) => { const e = document.createElementNS(NS, name); Object.entries(attrs).forEach(([k, v]) => e.setAttribute(k, v)); if (text !== undefined) e.textContent = text; svg.appendChild(e); return e; };
+  svg.innerHTML = '<defs><linearGradient id="gg" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#35e0c8"/><stop offset=".6" stop-color="#8b7bff"/><stop offset="1" stop-color="#ff7ab6"/></linearGradient></defs>';
+  const d = `M ${G.cx - G.R} ${G.cy} A ${G.R} ${G.R} 0 0 1 ${G.cx + G.R} ${G.cy}`;
+  add('path', { d, class: 'g-track', pathLength: 100 });
+  add('path', { d, class: 'g-val', id: 'gVal', pathLength: 100, 'stroke-dasharray': '100 100', 'stroke-dashoffset': 100 });
+  for (let v = 0; v <= 100; v += 5) {
+    const major = [25, 50, 75, 100].includes(v) || v === 10;
+    const [x1, y1] = gPoint(v, G.R + 12); const [x2, y2] = gPoint(v, G.R + (major ? 22 : 17));
+    add('line', { x1, y1, x2, y2, class: 'g-tick' + (major ? ' major' : ''), 'data-v': v });
+    if ([25, 50, 75, 100].includes(v)) { const [tx, ty] = gPoint(v, G.R + 42); add('text', { x: tx, y: ty + 3.5, class: 'g-lab', 'data-v': v }, v + ' %'); }
+  }
+  const nd = add('g', { class: 'g-needle', id: 'gNeedle' });
+  const ln = document.createElementNS(NS, 'line'); ln.setAttribute('x1', G.cx); ln.setAttribute('y1', G.cy); ln.setAttribute('x2', G.cx); ln.setAttribute('y2', G.cy - (G.R - 24)); nd.appendChild(ln);
+  const kn = document.createElementNS(NS, 'circle'); kn.setAttribute('cx', G.cx); kn.setAttribute('cy', G.cy); kn.setAttribute('r', 9); kn.setAttribute('class', 'g-needle-knob'); nd.appendChild(kn);
+  add('text', { x: G.cx, y: G.cy + 36, class: 'g-pct', id: 'gPct' }, '');
+  add('text', { x: G.cx, y: G.cy + 54, class: 'g-mode', id: 'gMode' }, '');
+}
+function localProfile(p) {
+  const h = S.hw; if (!h) return null;
+  let threads = Math.max(1, Math.round(h.cpu.threads * p / 100)); let note = '';
+  if (h.freeMem / 2 ** 30 < 2) { threads = Math.min(threads, 4); note = 'RAM disponible faible : threads limités à 4.'; }
+  return { power: p, threads, parallel: Math.max(1, Math.min(4, Math.round(h.cpu.threads * p / 100 / 3))), priority: p <= 25 ? 'below' : p > 85 ? 'above' : 'normal', note };
+}
+function drawGauge() {
+  const p = S.power;
+  $('gVal').setAttribute('stroke-dashoffset', String(100 - p));
+  $('gNeedle').style.transform = `rotate(${(p - 50) / 50 * 90}deg)`;
+  document.querySelectorAll('#gauge .g-tick').forEach((t) => t.classList.toggle('on', +t.dataset.v <= p));
+  document.querySelectorAll('#gauge .g-lab').forEach((t) => t.classList.toggle('on', +t.dataset.v <= p));
+  $('gPct').textContent = p + ' %'; $('gMode').textContent = (MODES.find((m) => p < m[0]) || MODES[3])[1];
+  $('gauge').setAttribute('aria-valuenow', String(p)); $('gauge').setAttribute('aria-valuetext', p + ' %');
+  document.querySelectorAll('#hwPresets .btn[data-p]').forEach((b) => b.classList.toggle('on', +b.dataset.p === p));
+  const pr = (S.hw && S.hw.profile && S.hw.profile.power === p) ? S.hw.profile : localProfile(p);
+  if (pr) {
+    const prio = { below: 'sous la normale', normal: 'normale', above: 'au-dessus de la normale' }[pr.priority];
+    $('hwEffect').innerHTML = `<b>${pr.threads}</b> thread${pr.threads > 1 ? 's' : ''} FFmpeg sur ${S.hw.cpu.threads}<br><b>${pr.parallel}</b> piste${pr.parallel > 1 ? 's' : ''} lue${pr.parallel > 1 ? 's' : ''} en parallèle au chargement<br>Priorité du processus : <b>${prio}</b>` + (pr.note ? `<br><span class="warn">${pr.note}</span>` : '');
+  }
+}
+function setPower(v, persist = true) {
+  S.power = Math.max(10, Math.min(100, Math.round(v / 5) * 5));
+  drawGauge();
+  if (persist) { clearTimeout(hwTimer); hwTimer = setTimeout(() => window.api.hwSet(S.power).then((r) => { if (S.hw) S.hw.profile = r.profile; drawGauge(); }), 150); }
+}
+function bindGauge() {
+  buildGauge();
+  $('hwPresets').innerHTML = PRESETS.map(([n, v]) => `<button class="btn small" data-p="${v}">${n} · ${v} %</button>`).join('') + '<button class="btn small" id="hwAutoChip" title="Réglage conseillé">Auto</button>';
+  $('hwPresets').querySelectorAll('.btn[data-p]').forEach((b) => { b.onclick = () => setPower(+b.dataset.p); });
+  const auto = () => { if (S.hw) setPower(S.hw.recommended); };
+  $('hwAuto').onclick = auto; $('hwAutoChip').onclick = auto;
+  const svg = $('gauge'); let drag = false;
+  const fromEvent = (e) => {
+    const pt = svg.createSVGPoint(); pt.x = e.clientX; pt.y = e.clientY; const q = pt.matrixTransform(svg.getScreenCTM().inverse());
+    let a = Math.atan2(G.cy - q.y, q.x - G.cx); if (a < 0) a = q.x < G.cx ? Math.PI : 0;
+    setPower((1 - a / Math.PI) * 100);
+  };
+  svg.addEventListener('pointerdown', (e) => { drag = true; svg.setPointerCapture(e.pointerId); fromEvent(e); });
+  svg.addEventListener('pointermove', (e) => { if (drag) fromEvent(e); });
+  svg.addEventListener('pointerup', () => { drag = false; });
+  svg.addEventListener('keydown', (e) => {
+    const k = { ArrowLeft: -5, ArrowDown: -5, ArrowRight: 5, ArrowUp: 5, PageDown: -25, PageUp: 25 }[e.key];
+    if (k) { e.preventDefault(); setPower(S.power + k); } else if (e.key === 'Home') { e.preventDefault(); setPower(10); } else if (e.key === 'End') { e.preventDefault(); setPower(100); }
+  });
+  S.power = 75; drawGauge();
+}
+const fmtGo = (b) => (b / 2 ** 30).toFixed(b / 2 ** 30 >= 10 ? 0 : 1).replace('.', ',') + ' Go';
+async function loadHw() {
+  try {
+    S.hw = await window.api.hwInfo(); S.power = S.hw.power;
+    const h = S.hw;
+    $('hwCpu').innerHTML = `${h.cpu.model}<small>${h.cpu.threads} threads logiques</small>`;
+    $('hwRam').innerHTML = `${fmtGo(h.totalMem)}<small>${fmtGo(h.freeMem)} disponibles</small>`;
+    $('hwRamBar').style.width = Math.round((1 - h.freeMem / h.totalMem) * 100) + '%';
+    $('hwGpu').innerHTML = h.gpus.length ? h.gpus.map((g) => `${g.name}<small>${[g.vramMB ? Math.round(g.vramMB / 1024) + ' Go de VRAM' : '', g.driver ? 'pilote ' + g.driver : ''].filter(Boolean).join(' · ') || 'GPU détecté'}</small>`).join('') : 'Non détecté';
+    drawGauge();
+  } catch (e) { /* ignore */ }
 }
 
 // ---------- Liaisons ----------
@@ -681,9 +851,15 @@ function bind() {
 
   // mises à jour
   const pop = $('updPanel');
-  $('btnUpdate').onclick = (e) => { e.stopPropagation(); pop.classList.toggle('hidden'); if (!pop.classList.contains('hidden')) { renderUpdates(); if (!S.upd) checkUpdates(false); } };
+  $('btnUpdate').onclick = (e) => { e.stopPropagation(); $('hwPanel').classList.add('hidden'); pop.classList.toggle('hidden'); if (!pop.classList.contains('hidden')) { renderUpdates(); if (!S.upd) checkUpdates(false); } };
   $('updRefresh').onclick = () => checkUpdates(false);
-  document.addEventListener('click', (e) => { if (!pop.contains(e.target) && !$('btnUpdate').contains(e.target)) pop.classList.add('hidden'); });
+  document.addEventListener('click', (e) => {
+    if (!pop.contains(e.target) && !$('btnUpdate').contains(e.target)) pop.classList.add('hidden');
+    if (!$('hwPanel').contains(e.target) && !$('btnHw').contains(e.target)) $('hwPanel').classList.add('hidden');
+  });
+  $('btnHw').onclick = (e) => { e.stopPropagation(); pop.classList.add('hidden'); $('hwPanel').classList.toggle('hidden'); if (!$('hwPanel').classList.contains('hidden')) loadHw(); };
+  bindGauge();
+  $('busyCancel').onclick = () => { const t = busy.top(); if (t && t.cancel) t.cancel(); };
 
   // hauteur de la table de montage (poignée)
   try { const h = Number(localStorage.getItem('tlh')); if (h >= 260) $('app').style.setProperty('--tlh', h + 'px'); } catch (e) { /* ignore */ }
@@ -731,6 +907,8 @@ function bind() {
 
   // raccourcis magnétoscope
   window.addEventListener('keydown', (e) => {
+    if (busy.blocking()) { if (e.key !== 'F12' && !(e.ctrlKey || e.metaKey)) e.preventDefault(); return; }
+    if (e.target && e.target.id === 'gauge') return;
     if (/INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && e.key !== ' ') return;
     if (e.key === 'i' || e.key === 'I') { $('btnSetIn').click(); return; }
     if (e.key === 'o' || e.key === 'O') { $('btnSetOut').click(); return; }
