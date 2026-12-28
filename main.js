@@ -408,9 +408,16 @@ const log=(m)=>{try{fs.appendFileSync(logf,new Date().toISOString()+' '+m+'\\n')
 const alive=(p)=>{try{process.kill(+p,0);return true}catch(e){return false}};
 const wait=(ms)=>new Promise((r)=>setTimeout(r,ms));
 (async()=>{log('attente fin de l application');for(let i=0;i<300&&alive(pid);i++)await wait(200);
-let ok=false;
-for(let i=0;i<60&&!ok;i++){try{fs.copyFileSync(src,dst);ok=fs.statSync(dst).size===fs.statSync(src).size;if(ok){try{fs.unlinkSync(src)}catch(e){}}}catch(e){log('copie : '+e.code);await wait(300)}}
-log(ok?'app.asar remplace':'ECHEC du remplacement');
+let ok=false;const sz=fs.statSync(src).size,tmp=dst+'.tmp',bak=dst+'.bak';
+for(let i=0;i<60&&!ok;i++){try{
+fs.copyFileSync(src,tmp);if(fs.statSync(tmp).size!==sz)throw Object.assign(new Error('taille'),{code:'SIZE'});
+try{fs.unlinkSync(bak)}catch(e){}
+let had=false;try{fs.renameSync(dst,bak);had=true}catch(e){if(e.code!=='ENOENT')throw e}
+try{fs.renameSync(tmp,dst)}catch(e){if(had){try{fs.renameSync(bak,dst)}catch(x){}}throw e}
+ok=fs.statSync(dst).size===sz;if(!ok&&had){try{fs.unlinkSync(dst);fs.renameSync(bak,dst)}catch(x){}}
+if(ok){try{fs.unlinkSync(src)}catch(e){}}
+}catch(e){log('copie : '+e.code);try{fs.unlinkSync(tmp)}catch(x){}await wait(300)}}
+log(ok?'app.asar remplace (sauvegarde app.asar.bak)':'ECHEC du remplacement - ancienne version conservee');
 const env={...process.env};delete env.ELECTRON_RUN_AS_NODE;
 cp.spawn(exe,[],{detached:true,stdio:'ignore',env}).unref();log('relance');})();`;
     const target = path.join(process.resourcesPath, 'app.asar');

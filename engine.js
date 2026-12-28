@@ -68,7 +68,9 @@ function defaultGains(sourceChannels, layoutId) {
   return out;
 }
 
-const DEFAULT_OPTIONS = { dialogueBoostDb: 4, dialogueAutoLevel: true, loudness: 'atsc', downmix: 'itu' };
+// centerExtract : part du centre (M = (L+R)/2) retirée des avants. 0,7 → voix centrée −9,7 dB dans L/R (contre −6 dB à 0,5)
+// et somme centre + avants cohérente avec le downmix stéréo du décodeur (0,707 · C + avant ≈ source, 0 dB).
+const DEFAULT_OPTIONS = { dialogueBoostDb: 4, dialogueAutoLevel: true, loudness: 'atsc', downmix: 'itu', centerExtract: 0.7 };
 
 // Préréglages de downmix Lo/Ro appliqués à une source multicanal avant l'upmix (sans effet sur une source mono/stéréo).
 //  itu    : standard ITU-R BS.775 / ATSC A/52 — centre -3 dB, LFE exclu
@@ -95,7 +97,7 @@ function describeChain(channel, sourceChannels, opts) {
   const o = Object.assign({}, DEFAULT_OPTIONS, opts);
   switch (channel) {
     case 'FC': return `Passe-haut 80 Hz · anti-boue 250 Hz −1,5 dB · présence 3 kHz +3 dB · compresseur 3:1${o.dialogueAutoLevel ? ' · nivellement voix' : ''} · +${o.dialogueBoostDb} dB · limiteur −1 dBFS`;
-    case 'FL': case 'FR': return mono ? 'Pseudo-stéréo décorrélée (Haas 11/17 ms) · passe-haut 150 Hz' : 'Extraction centre −25 % · creux 2,5 kHz −1,5 dB (laisse la voix au centre)';
+    case 'FL': case 'FR': return mono ? 'Pseudo-stéréo décorrélée (Haas 11/17 ms) · passe-haut 150 Hz' : `Extraction centre −${Math.round((Number.isFinite(+o.centerExtract) ? +o.centerExtract : 0.7) * 50)} % · creux 2,5 kHz −1,5 dB (laisse la voix au centre)`;
     case 'LFE': return 'Somme mono · passe-bas 120 Hz (2×) · passe-haut 20 Hz';
     case 'SL': case 'SR': return mono ? 'Ambiance par écho (40/70 ms) · passe-haut 100 Hz · passe-bas 9 kHz' : 'Différence L−R (phase opposée) · passe-haut 100 Hz · retard 12 ms';
     case 'BL': case 'BR': return mono ? 'Ambiance diffuse (écho 60/90 ms) · passe-haut 120 Hz · passe-bas 8 kHz' : 'Différence L−R · passe-haut 120 Hz · retard 25 ms';
@@ -142,8 +144,10 @@ function buildFilterGraph({ audioIndex = 0, sourceChannels = 2, layout = '5.1', 
     m = { FL: 'c0', FR: 'c0', FC: 'c0', LFE: 'c0', SL: 'c0', SR: 'c0', BL: 'c0', BR: 'c0' };
   } else {
     // Centre dérivé de la somme M/2 ; avant = source − 25 % du centre ; surround = différence (S/2).
+    const kx = Math.min(1, Math.max(0, Number(o.centerExtract))); // NaN → 0
+    const kd = r(1 - kx / 2); const ko = r(kx / 2);
     m = {
-      FL: '0.75*c0-0.25*c1', FR: '0.75*c1-0.25*c0', FC: '0.5*c0+0.5*c1', LFE: '0.5*c0+0.5*c1',
+      FL: `${kd}*c0-${ko}*c1`, FR: `${kd}*c1-${ko}*c0`, FC: '0.5*c0+0.5*c1', LFE: '0.5*c0+0.5*c1',
       SL: is71 ? '0.5*c0-0.5*c1' : '0.5*c0-0.5*c1', SR: is71 ? '0.5*c1-0.5*c0' : '0.5*c1-0.5*c0',
       BL: '0.5*c0-0.5*c1', BR: '0.5*c1-0.5*c0',
     };
@@ -237,6 +241,17 @@ function estimateSize({ formatId, layout, durationSec, sourceSize, originalAudio
  * Commande de mux/encodage complète.
  * @param {object} p {input, output, probe, audioIndex, formatId, layout, gains, options, keepOriginal, measured}
  */
+/** Dialnorm AC-3 (−31…−1) : niveau de dialogue réellement produit par la cible de loudness (−31 = neutre si aucune normalisation). */
+function ac3Dialnorm(target) {
+  const t = LOUDNESS_TARGETS[target];
+  return t && t.I !== null ? String(Math.max(-31, Math.min(-1, Math.round(t.I)))) : '-31';
+}
+/** Arguments codec d'un format, ajustés à la cible de loudness. */
+function codecArgsFor(formatId, target) {
+  const a = FORMATS[formatId].codecArgs.slice();
+  if (formatId === 'ac3') { const i = a.indexOf('-dialnorm'); if (i >= 0) a[i + 1] = ac3Dialnorm(target); }
+  return a;
+}
 function buildEncodeArgs(p) {
   const F = FORMATS[p.formatId];
   const probe = p.probe;
@@ -254,7 +269,7 @@ function buildEncodeArgs(p) {
   args.push('-c', 'copy');
   if (probe.subs.some((s) => s.codec === 'mov_text')) args.push('-c:s', 'srt');
   // La nouvelle piste est le 1er flux audio de sortie
-  args.push(...F.codecArgs.map((a) => a).reduce((acc, a, i, arr) => {
+  args.push(...codecArgsFor(p.formatId, target).reduce((acc, a, i, arr) => {
     // -c:a → -c:a:0 ; autres options audio ciblées sur a:0 également
     if (a === '-c:a') acc.push('-c:a:0'); else if (a === '-b:a') acc.push('-b:a:0'); else if (a === '-ar') acc.push('-ar:a:0');
     else if (a === '-strict') acc.push('-strict:a:0'); else acc.push(a);
@@ -304,7 +319,7 @@ function buildSampleArgs(p, inT, len, sampleOut, previewOut) {
   const a = ['-hide_banner', '-y', '-nostdin', '-ss', String(inT), '-t', String(len), '-i', p.input, '-filter_complex', graph];
   // sortie 1 : MKV de test
   if (p.probe.video) a.push('-map', '0:v:0', '-vf', 'scale=-2:360:flags=fast_bilinear,format=yuv420p', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '32');
-  a.push('-map', '[out]', ...F.codecArgs.map((x) => (x === '-c:a' ? '-c:a:0' : x === '-b:a' ? '-b:a:0' : x === '-ar' ? '-ar:a:0' : x === '-strict' ? '-strict:a:0' : x)));
+  a.push('-map', '[out]', ...codecArgsFor(p.formatId, target).map((x) => (x === '-c:a' ? '-c:a:0' : x === '-b:a' ? '-b:a:0' : x === '-ar' ? '-ar:a:0' : x === '-strict' ? '-strict:a:0' : x)));
   a.push('-metadata:s:a:0', `title=${F.trackTitle(p.layout)} (échantillon)`, '-f', 'matroska', sampleOut);
   // sortie 2 : aperçu stéréo
   a.push('-map', '[prev]', '-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-f', 'ipod', previewOut);
@@ -327,4 +342,4 @@ function parseLoudnormJson(stderr) {
 }
 
 module.exports = { DOWNMIX_PRESETS, downmixTerms, LAYOUTS, CHANNEL_INFO, FORMATS, LOUDNESS_TARGETS, DEFAULT_OPTIONS, defaultGains, describeChain,
-  buildFilterGraph, buildEncodeArgs, buildAnalysisArgs, buildWaveformArgs, buildSampleArgs, buildSampleAnalysisArgs, loudnormFilter, parseLoudnormJson, estimateSize, dbToLin };
+  ac3Dialnorm, codecArgsFor, buildFilterGraph, buildEncodeArgs, buildAnalysisArgs, buildWaveformArgs, buildSampleArgs, buildSampleAnalysisArgs, loudnormFilter, parseLoudnormJson, estimateSize, dbToLin };
