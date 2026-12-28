@@ -109,7 +109,7 @@ function describeChain(channel, sourceChannels, opts) {
  * Construit le graphe filter_complex.
  * @returns {string} graphe se terminant par l'étiquette [out]
  */
-function buildFilterGraph({ audioIndex = 0, sourceChannels = 2, layout = '5.1', gains, options = {}, formatId = 'ac3',
+function buildFilterGraph({ audioIndex = 0, sourceChannels = 2, layout = '5.1', gains, options = {}, formatId = 'ac3', formatId2 = null,
   finalLoudnorm = null, waveform = false, previewDownmix = false, srcChannels = 0, srcMask = null }) {
   const L = LAYOUTS[layout];
   const F = FORMATS[formatId];
@@ -194,19 +194,26 @@ function buildFilterGraph({ audioIndex = 0, sourceChannels = 2, layout = '5.1', 
     parts.push(`${joined}${tail},aresample=osr=4000,aformat=sample_fmts=s16:channel_layouts=${L.ff}[out]`);
     return parts.join(';');
   }
+  const F2 = formatId2 ? FORMATS[formatId2] : null;
   const post = [];
   if (finalLoudnorm) {
     post.push(finalLoudnorm);
     post.push('aresample=osr=48000'); // loudnorm travaille en 192 kHz
   }
-  post.push(`alimiter=limit=${F.limit}:attack=2:release=50:level=0`);
-  post.push(`aformat=sample_fmts=${F.sampleFmt}:channel_layouts=${L.ff}`);
-  if (previewDownmix) {
-    // Second flux : downmix stéréo (Lo/Ro) pour l'écoute de l'échantillon dans l'application
-    parts.push(`${joined}${tail},${post.join(',')},asplit=2[out][o2]`);
-    parts.push('[o2]pan=stereo|FL=0.8*FL+0.6*FC+0.45*SL|FR=0.8*FR+0.6*FC+0.45*SR,alimiter=limit=0.9:level=0[prev]');
-  } else {
+  // Limiteur de true-peak : le plus strict des deux formats quand deux sorties sont demandées
+  post.push(`alimiter=limit=${F2 ? Math.min(F.limit, F2.limit) : F.limit}:attack=2:release=50:level=0`);
+  const fmt = (X) => `aformat=sample_fmts=${X.sampleFmt}:channel_layouts=${L.ff}`;
+  const prevPan = 'pan=stereo|FL=0.8*FL+0.6*FC+0.45*SL|FR=0.8*FR+0.6*FC+0.45*SR,alimiter=limit=0.9:level=0';
+  // Branches : sortie 1, sortie 2 (optionnelle), aperçu stéréo (échantillon)
+  const br = [{ lab: 'out', f: F }];
+  if (F2) br.push({ lab: 'out2', f: F2 });
+  if (previewDownmix) br.push({ lab: 'prev', prev: true });
+  if (br.length === 1) {
+    post.push(fmt(F));
     parts.push(`${joined}${tail},${post.join(',')}[out]`);
+  } else {
+    parts.push(`${joined}${tail},${post.join(',')},asplit=${br.length}${br.map((b, i) => `[b${i}]`).join('')}`);
+    br.forEach((b, i) => parts.push(`[b${i}]${b.prev ? prevPan : fmt(b.f)}[${b.lab}]`));
   }
   return parts.join(';');
 }
@@ -252,33 +259,40 @@ function codecArgsFor(formatId, target) {
   if (formatId === 'ac3') { const i = a.indexOf('-dialnorm'); if (i >= 0) a[i + 1] = ac3Dialnorm(target); }
   return a;
 }
+/** Options codec ciblées sur la piste de sortie `idx` (-c:a:IDX, -b:a:IDX…) pour encoder plusieurs pistes dans un même fichier. */
+function codecArgsIdx(formatId, target, idx) {
+  const a = codecArgsFor(formatId, target); const out = [];
+  for (let i = 0; i < a.length; i += 2) out.push(`${a[i]}:a:${idx}`.replace(/^(-c):a:/, '$1:a:'), a[i + 1]);
+  return out;
+}
 function buildEncodeArgs(p) {
   const F = FORMATS[p.formatId];
+  const F2 = p.formatId2 ? FORMATS[p.formatId2] : null;
+  const nOut = F2 ? 2 : 1;
   const probe = p.probe;
   const src = probe.audio[p.audioIndex];
   const target = (p.options && p.options.loudness) || DEFAULT_OPTIONS.loudness;
   const graph = buildFilterGraph({
     audioIndex: p.audioIndex, sourceChannels: Math.min(src.channels, 3), srcChannels: src.channels, srcMask: p.srcMask, layout: p.layout, gains: p.gains,
-    options: p.options, formatId: p.formatId, finalLoudnorm: loudnormFilter(target, p.measured),
+    options: p.options, formatId: p.formatId, formatId2: p.formatId2 || null, finalLoudnorm: loudnormFilter(target, p.measured),
   });
   const args = ['-hide_banner', '-y', '-nostdin', '-i', p.input, '-filter_complex', graph];
   args.push('-map', '0:v?', '-map', '[out]');
+  if (F2) args.push('-map', '[out2]');
   const keep = p.keepOriginal ? (p.keepTracks || probe.audio.map((_, i) => i)) : [];
   keep.forEach((i) => args.push('-map', `0:a:${i}`));
   args.push('-map', '0:s?', '-map', '0:t?', '-map_chapters', '0');
   args.push('-c', 'copy');
   if (probe.subs.some((s) => s.codec === 'mov_text')) args.push('-c:s', 'srt');
-  // La nouvelle piste est le 1er flux audio de sortie
-  args.push(...codecArgsFor(p.formatId, target).reduce((acc, a, i, arr) => {
-    // -c:a → -c:a:0 ; autres options audio ciblées sur a:0 également
-    if (a === '-c:a') acc.push('-c:a:0'); else if (a === '-b:a') acc.push('-b:a:0'); else if (a === '-ar') acc.push('-ar:a:0');
-    else if (a === '-strict') acc.push('-strict:a:0'); else acc.push(a);
-    return acc;
-  }, []));
+  // Les nouvelles pistes sont les premiers flux audio de sortie (a:0, puis a:1)
+  args.push(...codecArgsIdx(p.formatId, target, 0));
+  if (F2) args.push(...codecArgsIdx(p.formatId2, target, 1));
   const lang = src.lang || 'und';
   args.push('-metadata:s:a:0', `title=${F.trackTitle(p.layout)}`, '-metadata:s:a:0', `language=${lang}`);
+  if (F2) args.push('-metadata:s:a:1', `title=${F2.trackTitle(p.layout)}`, '-metadata:s:a:1', `language=${lang}`);
   args.push('-disposition:a:0', 'default');
-  keep.forEach((_, i) => args.push(`-disposition:a:${i + 1}`, '0'));
+  if (F2) args.push('-disposition:a:1', '0');
+  keep.forEach((_, i) => args.push(`-disposition:a:${i + nOut}`, '0'));
   args.push('-progress', 'pipe:1', '-stats_period', '0.5', p.output);
   return args;
 }
@@ -314,13 +328,16 @@ function buildSampleArgs(p, inT, len, sampleOut, previewOut) {
   const target = (p.options && p.options.loudness) || DEFAULT_OPTIONS.loudness;
   const graph = buildFilterGraph({
     audioIndex: p.audioIndex, sourceChannels: Math.min(src.channels, 3), srcChannels: src.channels, srcMask: p.srcMask, layout: p.layout, gains: p.gains,
-    options: p.options, formatId: p.formatId, finalLoudnorm: loudnormFilter(target, p.measured), previewDownmix: true,
+    options: p.options, formatId: p.formatId, formatId2: p.formatId2 || null, finalLoudnorm: loudnormFilter(target, p.measured), previewDownmix: true,
   });
   const a = ['-hide_banner', '-y', '-nostdin', '-ss', String(inT), '-t', String(len), '-i', p.input, '-filter_complex', graph];
   // sortie 1 : MKV de test
   if (p.probe.video) a.push('-map', '0:v:0', '-vf', 'scale=-2:360:flags=fast_bilinear,format=yuv420p', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '32');
-  a.push('-map', '[out]', ...codecArgsFor(p.formatId, target).map((x) => (x === '-c:a' ? '-c:a:0' : x === '-b:a' ? '-b:a:0' : x === '-ar' ? '-ar:a:0' : x === '-strict' ? '-strict:a:0' : x)));
-  a.push('-metadata:s:a:0', `title=${F.trackTitle(p.layout)} (échantillon)`, '-f', 'matroska', sampleOut);
+  a.push('-map', '[out]', ...codecArgsIdx(p.formatId, target, 0));
+  if (p.formatId2) a.push('-map', '[out2]', ...codecArgsIdx(p.formatId2, target, 1));
+  a.push('-metadata:s:a:0', `title=${F.trackTitle(p.layout)} (échantillon)`);
+  if (p.formatId2) a.push('-metadata:s:a:1', `title=${FORMATS[p.formatId2].trackTitle(p.layout)} (échantillon)`);
+  a.push('-f', 'matroska', sampleOut);
   // sortie 2 : aperçu stéréo
   a.push('-map', '[prev]', '-c:a', 'aac', '-b:a', '128k', '-ar', '48000', '-f', 'ipod', previewOut);
   return a;
@@ -342,4 +359,4 @@ function parseLoudnormJson(stderr) {
 }
 
 module.exports = { DOWNMIX_PRESETS, downmixTerms, LAYOUTS, CHANNEL_INFO, FORMATS, LOUDNESS_TARGETS, DEFAULT_OPTIONS, defaultGains, describeChain,
-  ac3Dialnorm, codecArgsFor, buildFilterGraph, buildEncodeArgs, buildAnalysisArgs, buildWaveformArgs, buildSampleArgs, buildSampleAnalysisArgs, loudnormFilter, parseLoudnormJson, estimateSize, dbToLin };
+  ac3Dialnorm, codecArgsFor, codecArgsIdx, buildFilterGraph, buildEncodeArgs, buildAnalysisArgs, buildWaveformArgs, buildSampleArgs, buildSampleAnalysisArgs, loudnormFilter, parseLoudnormJson, estimateSize, dbToLin };

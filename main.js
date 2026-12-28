@@ -251,7 +251,7 @@ ipcMain.handle('estimate:sample', async (_e, p) => {
   const dur = p.probe.duration; const len = Math.min(20, dur);
   const ss = Math.max(0, dur * 0.4 - len / 2);
   const out = path.join(os.tmpdir(), `surround-est-${Date.now()}.mkv`);
-  const args = E.buildEncodeArgs({ ...p, input: p.input, output: out, keepOriginal: false, measured: null, options: { ...p.options, loudness: 'off' } });
+  const args = E.buildEncodeArgs({ ...p, formatId2: null, input: p.input, output: out, keepOriginal: false, measured: null, options: { ...p.options, loudness: 'off' } });
   const i = args.indexOf('-i');
   args.splice(i, 0, '-ss', String(ss), '-t', String(len));
   args.splice(args.indexOf(out), 0, '-f', 'matroska');
@@ -290,11 +290,12 @@ ipcMain.handle('job:start', async (_e, p) => {
     // Contrôle de synchronisation
     const out = await probe(FFPROBE(), p.output);
     const na = out.audio[0];
+    const news = out.audio.slice(0, p.formatId2 ? 2 : 1); // nouvelles pistes encodées
     const sync = {
-      durationDeltaMs: Math.round(Math.abs((na.duration || 0) - (out.video ? out.video.duration : out.duration)) * 1000),
-      startDeltaMs: Math.round(Math.abs((na.startTime || 0) - (out.video ? out.video.startTime : 0)) * 1000),
+      durationDeltaMs: Math.max(...news.map((t) => Math.round(Math.abs((t.duration || 0) - (out.video ? out.video.duration : out.duration)) * 1000))),
+      startDeltaMs: Math.max(...news.map((t) => Math.round(Math.abs((t.startTime || 0) - (out.video ? out.video.startTime : 0)) * 1000))),
     };
-    return { ok: true, output: p.output, size: out.size, tracks: out.audio.length, codec: na.codec, channels: na.channels, sync, measured };
+    return { ok: true, output: p.output, size: out.size, tracks: out.audio.length, codec: na.codec, channels: na.channels, codecs: news.map((t) => t.codec), sync, measured };
   } catch (e) {
     currentJob = null;
     try { fs.unlinkSync(tmp); } catch (x) { /* ignore */ }

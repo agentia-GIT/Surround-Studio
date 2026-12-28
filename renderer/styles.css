@@ -282,3 +282,6 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;heigh
 .hw-note{font-size:11px;color:var(--mute);line-height:1.5}
 #gauge text{stroke:none}
 .ring .r-dots,.ring .r-track{stroke-linecap:round}
+
+.h3b{margin-top:14px}.opt-tag{font-size:10px;font-weight:600;color:var(--dim);border:1px solid var(--line2);border-radius:8px;padding:1px 6px;margin-left:6px;vertical-align:middle;text-transform:none;letter-spacing:0}
+.fmt.off{opacity:.38;cursor:not-allowed}.fmt.none .n{font-weight:600}

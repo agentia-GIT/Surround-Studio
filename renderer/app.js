@@ -3,7 +3,7 @@
 const $ = (id) => document.getElementById(id);
 const RULER = 24; const SEC = 30; const GAP = 12; const ROW_HEAD = 30; const ROW_CH = 24; const ROW_OUT = 30; const GUTTER = 300; const MAX_SEL = 120;
 const S = {
-  eng: null, media: null, convIndex: 0, mute: [], waves: [], audios: [], outWave: null, formatId: 'ac3', layout: '5.1',
+  eng: null, media: null, convIndex: 0, mute: [], waves: [], audios: [], outWave: null, formatId: 'ac3', formatId2: null, layout: '5.1',
   gains: {}, loop: false, zoom: 1, outPath: '', busy: false, losslessKbps: null, estToken: 0, gen: 0, owGen: 0,
   disabled: [], chMute: [], chOff: [], expanded: [], gains2: null, outMute: {}, outOff: {}, ac: null, nodes: [], sel: null, sample: null, sampleAudio: null, ab: 'src', stopAtB: false, upd: null,
 };
@@ -79,11 +79,34 @@ function buildFormats() {
     b.onclick = () => selectFormat(id);
     box.appendChild(b);
   });
+  buildFormats2();
   renderLayoutRow();
+}
+// 2ᵉ sortie : « Aucune » ou l'un des deux autres formats (jamais le même que la sortie 1)
+function buildFormats2() {
+  const box = $('formats2'); box.innerHTML = '';
+  const mk = (id, n, d) => {
+    const b = document.createElement('button');
+    const dis = id && id === S.formatId;
+    b.className = 'fmt' + (id ? '' : ' none') + ((S.formatId2 || null) === id ? ' sel' : '') + (dis ? ' off' : '');
+    b.dataset.id = id || ''; b.setAttribute('role', 'radio'); b.disabled = dis;
+    b.innerHTML = `<span class="k">${CHECK}</span><span class="n">${n}</span><span class="d">${d}</span>`;
+    b.onclick = () => selectFormat2(id);
+    box.appendChild(b);
+  };
+  mk(null, 'Aucune', 'une seule piste encodée');
+  ['ac3', 'dts', 'truehd'].forEach((id) => { const f = S.eng.engine.formats[id]; mk(id, f.label, f.detail); });
+}
+function selectFormat2(id) {
+  S.formatId2 = id; buildFormats2();
+  S.losslessKbps = null; invalidateSample();
+  updateEstimate(); suggestOutput(); rebuildTimeline();
 }
 function selectFormat(id) {
   S.formatId = id;
-  document.querySelectorAll('.fmt').forEach((b) => b.classList.toggle('sel', b.dataset.id === id));
+  if (S.formatId2 === id) S.formatId2 = null;
+  document.querySelectorAll('#formats .fmt').forEach((b) => b.classList.toggle('sel', b.dataset.id === id));
+  buildFormats2();
   S.losslessKbps = null; invalidateSample();
   updateEstimate(); suggestOutput(); measureLossless(); rebuildTimeline();
 }
@@ -120,7 +143,8 @@ function updateEstimate() {
   const m = S.media; const f = S.eng.engine.formats[S.formatId]; const keep = $('optKeep').checked;
   let kbps; let tag = '';
   if (f.lossless) { kbps = S.losslessKbps || 6 * 24 * 48 * (f.ratio || 0.55); tag = S.losslessKbps ? 'mesuré sur 20 s' : 'estimation approximative'; } else kbps = f.bitrateKbps;
-  const newTrack = kbps * 125 * m.duration;
+  let newTrack = kbps * 125 * m.duration;
+  if (S.formatId2) { const f2 = S.eng.engine.formats[S.formatId2]; newTrack += (f2.lossless ? 6 * 24 * 48 * (f2.ratio || 0.55) : f2.bitrateKbps) * 125 * m.duration; if (f2.lossless) tag = tag || 'estimation approximative'; }
   const bytes = (x) => (x.bitRate || 0) / 8 * m.duration;
   const removed = m.audio.reduce((a, x, i) => a + (!keep || S.disabled[i] ? bytes(x) : 0), 0);
   const base = m.size - removed;
@@ -264,7 +288,8 @@ function updateSrcInfo() {
 function suggestOutput() {
   if (!S.media) return;
   const f = S.eng.engine.formats[S.formatId];
-  S.outPath = `${S.media.file.replace(/\.[^.\\/]+$/, '')}.${f.short}-51.mkv`;
+  const f2 = S.formatId2 ? S.eng.engine.formats[S.formatId2] : null;
+  S.outPath = `${S.media.file.replace(/\.[^.\\/]+$/, '')}.${f.short}${f2 ? '+' + f2.short : ''}-51.mkv`;
   $('outPath').value = S.outPath;
 }
 
@@ -329,7 +354,7 @@ function layoutRows() {
   });
   rows.push({ type: 'gap', y, h: GAP }); y += GAP;
   const f = S.eng.engine.formats[S.formatId];
-  rows.push({ type: 'sec', kind: 'out', y, h: SEC, label: 'Sortie', sub: `${f.short} ${S.layout} · issue de la piste #${S.convIndex + 1}` }); y += SEC;
+  rows.push({ type: 'sec', kind: 'out', y, h: SEC, label: 'Sortie', sub: `${f.short}${S.formatId2 ? ' + ' + S.eng.engine.formats[S.formatId2].short : ''} ${S.layout} · issue de la piste #${S.convIndex + 1}` }); y += SEC;
   outChannels().forEach((c) => { rows.push({ type: 'out', c, y, h: ROW_OUT }); y += ROW_OUT; });
   return { rows, total: y };
 }
@@ -608,7 +633,7 @@ const srcMask = () => (S.chOff[S.convIndex] || []).map((o) => (o ? 0 : 1));
 function jobParams() {
   return {
     srcMask: srcMask(),
-    input: S.media.file, output: S.outPath, probe: S.media, audioIndex: S.convIndex, formatId: S.formatId, layout: S.layout,
+    input: S.media.file, output: S.outPath, probe: S.media, audioIndex: S.convIndex, formatId: S.formatId, formatId2: S.formatId2, layout: S.layout,
     gains: S.gains, keepOriginal: $('optKeep').checked, keepTracks: S.media.audio.map((_, i) => i).filter((i) => !S.disabled[i]),
     options: { dialogueBoostDb: +$('optBoost').value, dialogueAutoLevel: $('optAuto').checked, loudness: $('optLoud').value, downmix: $('optDown').value,
       silent: outChannels().filter((c) => S.outMute[c] || S.outOff[c]) },
@@ -626,7 +651,7 @@ async function convert() {
   if (r.ok) {
     const s = r.sync; const good = s.durationDeltaMs <= 50 && s.startDeltaMs <= 50;
     const html = `<b class="ok">Conversion terminée</b><br>Fichier : <b>${r.output.split(/[\\/]/).pop()}</b> · ${fmtSize(r.size)}<br>` +
-      `Pistes audio : ${r.tracks} · nouvelle piste ${r.codec.toUpperCase()} ${r.channels} canaux (par défaut)<br>` +
+      `Pistes audio : ${r.tracks} · nouvelle(s) piste(s) ${(r.codecs || [r.codec]).map((c) => c.toUpperCase()).join(' + ')} ${r.channels} canaux (la 1ʳᵉ par défaut)<br>` +
       `Synchro : écart de durée ${s.durationDeltaMs} ms · décalage de départ ${s.startDeltaMs} ms ` + (good ? '<span class="ok">✔ synchronisé</span>' : '<span class="warn">⚠ à vérifier</span>') +
       (r.measured ? `<br>Loudness mesuré avant normalisation : ${(+r.measured.input_i).toFixed(1)} LUFS · crête ${(+r.measured.input_tp).toFixed(1)} dBTP` : '') +
       '<br><button class="btn small" id="btnReveal" style="margin-top:8px">Afficher dans le dossier</button>';

@@ -1,7 +1,7 @@
 {
   "name": "surround-studio",
   "productName": "Surround Studio",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "description": "Conversion de pistes audio mono/stéréo en surround (AC-3, DTS, LPCM, TrueHD) avec remux MKV synchronisé",
   "main": "main.js",
   "author": "freesoul",
