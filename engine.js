@@ -262,7 +262,7 @@ function codecArgsFor(formatId, target) {
 /** Options codec ciblées sur la piste de sortie `idx` (-c:a:IDX, -b:a:IDX…) pour encoder plusieurs pistes dans un même fichier. */
 function codecArgsIdx(formatId, target, idx) {
   const a = codecArgsFor(formatId, target); const out = [];
-  for (let i = 0; i < a.length; i += 2) out.push(`${a[i]}:a:${idx}`.replace(/^(-c):a:/, '$1:a:'), a[i + 1]);
+  for (let i = 0; i < a.length; i += 2) out.push(`${a[i].replace(/:a$/, '')}:a:${idx}`, a[i + 1]); // -c:a → -c:a:IDX (et non -c:a:a:IDX)
   return out;
 }
 function buildEncodeArgs(p) {
